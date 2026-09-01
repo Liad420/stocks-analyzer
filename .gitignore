@@ -1,0 +1,13 @@
+# Secrets
+.env
+
+# Databases
+*.db
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Generated charts
+charts/
