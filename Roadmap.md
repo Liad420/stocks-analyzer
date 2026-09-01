@@ -10,9 +10,9 @@
 - [x] Task 1.3: Initialize `database.py` with SQLite logic. Create tables for `scanned_tickers` (with cooldown timestamps) to prevent duplicate alerts. ✅ Done & user-tested: self-test passed; real `scanner_results.db` migrated with all 85 existing rows preserved. Consolidates DB code scattered in `bulk_scanner.py`/`scanner.py`; adds the missing 24h cooldown logic.
 - [x] Task 1.4 *(new)*: Retire or quarantine legacy `scanner.py` — it depends on `yfinance` + `matplotlib`, both uninstalled; the MCP-native `bulk_scanner.py` is its replacement. ✅ Done: moved to `legacy/` with README.
 
-## Phase 2: Technical Analysis Upgrade
-- [ ] Task 2.1: Refactor existing TA logic to integrate `pandas-ta` or `scipy.signal` for robust peak/trough and pattern detection. *⚠️ Neither is installed — alternatives: (a) ask user to install `scipy` (small, reliable `scipy.signal.argrelextrema`), or (b) harden the existing pure-Python extrema helpers in `patterns.py` with zero new deps. Recommend (b) first, install only if precision issues appear.*
-- [ ] Task 2.2: Add Risk Management calculations (Entry, Stop Loss below support, Take Profit targets) to the pattern logic. *(Zero new deps — pure math on existing anchors/levels. Entry = breakout level, SL below handle/base low, TP via measured-move / 2:1 R-multiple.)*
+## Phase 2: Technical Analysis Upgrade ✅ COMPLETE
+- [x] Task 2.1: Refactor existing TA logic to integrate `pandas-ta` or `scipy.signal` for robust peak/trough and pattern detection. ✅ Done: installed `scipy` 1.18.1; `_local_extrema` now uses `scipy.signal.find_peaks` with prominence filtering (3% of median price) — filters noise pivots while keeping the same function contract. Synthetic + live MCP tests pass.
+- [x] Task 2.2: Add Risk Management calculations (Entry, Stop Loss below support, Take Profit targets) to the pattern logic. ✅ Done: `compute_risk()` + `risk` field on `PatternMatch`; all 5 detectors wired (Entry=breakout pivot, SL=2% under support, TP1/TP2 = measured-move & 2:1 R ordered, `rr_ok` flag at 1.5 R:R). Validated on synthetic + live AAPL/NVDA/TSLA scans.
 
 ## Phase 3: Visuals & Charting
 - [ ] Task 3.1: Update `charting.py` to overlay Entry, SL, and TP horizontal lines on the Plotly charts. *(Zero new deps ✅)*

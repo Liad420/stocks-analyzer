@@ -31,6 +31,7 @@ Your goal is to build and upgrade the "STOCKS ANALYZER" project into a productio
 
 # 5. Workflow & Agent Behavior
 - No Placeholders: Deliver complete, runnable code. Do not leave TODO stubs.
+- Build It Right, Once: When a choice exists between a quick hack and a robust, production-grade solution, ALWAYS pick the robust one. Prefer well-maintained standard libraries/tools over hand-rolled approximations. The user wants to build this project once, on a foundation that is 100% working.
 - Troubleshooting: If TradingView MCP is unavailable, check `cline_mcp_settings.json` first.
 - Wait for Testing: After writing code, PAUSE. Instruct the user how to run it in PowerShell, and wait for their terminal output.
 - Language Policy: All code, variables, and GitHub commit messages MUST be in English.
