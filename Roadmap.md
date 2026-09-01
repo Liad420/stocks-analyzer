@@ -6,9 +6,9 @@
 
 ## Phase 1: Foundation & Safe State
 - [x] Task 1.1: Create/verify `.gitignore` (ensure `.env`, `*.db`, `__pycache__/`, `charts/` are ignored). ✅ Done & committed with the roadmap initialization.
-- [ ] Task 1.2: Create a `.env.example` file with placeholder variables for TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID. *(python-dotenv already installed ✅)* — DONE locally, awaiting user test confirmation before checkbox.
-- [ ] Task 1.3: Initialize `database.py` with SQLite logic. Create tables for `scanned_tickers` (with cooldown timestamps) to prevent duplicate alerts. *(Consolidates the DB code currently scattered in `bulk_scanner.py`/`scanner.py` into one module; cooldown logic is genuinely missing today — every scan re-alerts.)* — DONE locally: self-test passed, real DB migrated (85 rows preserved), awaiting user confirmation.
-- [ ] Task 1.4 *(new)*: Retire or quarantine legacy `scanner.py` — it depends on `yfinance` + `matplotlib`, both uninstalled; the MCP-native `bulk_scanner.py` is its replacement. — DONE locally: moved to `legacy/` with README, awaiting user confirmation.
+- [x] Task 1.2: Create a `.env.example` file with placeholder variables for TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID. ✅ Done & user-tested (python-dotenv already installed).
+- [x] Task 1.3: Initialize `database.py` with SQLite logic. Create tables for `scanned_tickers` (with cooldown timestamps) to prevent duplicate alerts. ✅ Done & user-tested: self-test passed; real `scanner_results.db` migrated with all 85 existing rows preserved. Consolidates DB code scattered in `bulk_scanner.py`/`scanner.py`; adds the missing 24h cooldown logic.
+- [x] Task 1.4 *(new)*: Retire or quarantine legacy `scanner.py` — it depends on `yfinance` + `matplotlib`, both uninstalled; the MCP-native `bulk_scanner.py` is its replacement. ✅ Done: moved to `legacy/` with README.
 
 ## Phase 2: Technical Analysis Upgrade
 - [ ] Task 2.1: Refactor existing TA logic to integrate `pandas-ta` or `scipy.signal` for robust peak/trough and pattern detection. *⚠️ Neither is installed — alternatives: (a) ask user to install `scipy` (small, reliable `scipy.signal.argrelextrema`), or (b) harden the existing pure-Python extrema helpers in `patterns.py` with zero new deps. Recommend (b) first, install only if precision issues appear.*
