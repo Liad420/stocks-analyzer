@@ -92,7 +92,10 @@ if __name__ == "__main__":
     out = summarize_news("AAPL")
     assert out is not None, "live Tavily call failed — check key/network"
     assert out["summary"] and len(out["summary"]) > 0, "empty summary"
-    assert out["summary"].count(".") <= MAX_SENTENCES + 1, \
-        f"summary longer than {MAX_SENTENCES} sentences: {out['summary']}"
+    # 2-sentence property: the trimmer must be a no-op on the summary.
+    # (Counting "." chars breaks on decimals like "up 2.5%".)
+    from news_agent import _two_sentences
+    assert _two_sentences(out["summary"]) == out["summary"], \
+        f"summary exceeds {MAX_SENTENCES} sentences: {out['summary']}"
     print(f"news_agent.py self-test: ALL CHECKS PASSED\n"
           f"  AAPL summary: {out['summary']}\n  source: {out['url']}")
