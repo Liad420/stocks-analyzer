@@ -34,7 +34,12 @@ load_dotenv()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(HERE, "logs")
-SCAN_TIME = os.getenv("SCAN_TIME", "16:05")   # local time, after the US close
+SCAN_TIME = os.getenv("SCAN_TIME", "16:05")   # legacy single time, still honored
+# One or more daily scan times (local), e.g. "15:00,23:05" for a morning brief
+# + an after-close scan. Cooldown dedupes, so two runs never double-alert.
+SCAN_TIMES = sorted(t.strip() for t in
+                    (os.getenv("SCAN_TIMES") or SCAN_TIME).split(",")
+                    if t.strip())
 ALERT_PAUSE_SEC = 1.1                          # Telegram throttle headroom
 POLL_SEC = 60                                  # scheduler wake-up granularity
 
@@ -62,12 +67,16 @@ def is_trading_day(d: datetime) -> bool:
 
 
 def next_run(now: datetime) -> datetime:
-    """Next trading day at SCAN_TIME local (today counts if still ahead)."""
-    hh, mm = map(int, SCAN_TIME.split(":"))
-    cand = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-    while not (is_trading_day(cand) and cand > now):
-        cand += timedelta(days=1)
-    return cand
+    """Next trading-day slot among SCAN_TIMES (today counts if still ahead)."""
+    best = None
+    for spec in SCAN_TIMES:
+        hh, mm = map(int, spec.split(":"))
+        cand = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        while not (is_trading_day(cand) and cand > now):
+            cand += timedelta(days=1)
+        if best is None or cand < best:
+            best = cand
+    return best
 
 
 def alert_cycle(relevant: list[dict], dry_run: bool, db: Database) -> int:
@@ -144,7 +153,7 @@ def main() -> None:
         return
 
     log.info("scheduler started — weekdays at %s local (Ctrl+C to stop)",
-             SCAN_TIME)
+             ", ".join(SCAN_TIMES))
     while True:
         target = next_run(datetime.now())
         log.info("next run: %s", target)
