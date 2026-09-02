@@ -14,9 +14,9 @@
 - [x] Task 2.1: Refactor existing TA logic to integrate `pandas-ta` or `scipy.signal` for robust peak/trough and pattern detection. ✅ Done: installed `scipy` 1.18.1; `_local_extrema` now uses `scipy.signal.find_peaks` with prominence filtering (3% of median price) — filters noise pivots while keeping the same function contract. Synthetic + live MCP tests pass.
 - [x] Task 2.2: Add Risk Management calculations (Entry, Stop Loss below support, Take Profit targets) to the pattern logic. ✅ Done: `compute_risk()` + `risk` field on `PatternMatch`; all 5 detectors wired (Entry=breakout pivot, SL=2% under support, TP1/TP2 = measured-move & 2:1 R ordered, `rr_ok` flag at 1.5 R:R). Validated on synthetic + live AAPL/NVDA/TSLA scans.
 
-## Phase 3: Visuals & Charting
-- [ ] Task 3.1: Update `charting.py` to overlay Entry, SL, and TP horizontal lines on the Plotly charts. *(Zero new deps ✅)*
-- [ ] Task 3.2: Implement logic to export a static image (e.g., PNG) of the chart to be used for Telegram, alongside the interactive HTML. *⚠️ Requires `kaleido` — must ask user to install. Alternative: Chrome-based export via installed `plotly_get_chrome`.*
+## Phase 3: Visuals & Charting ✅ COMPLETE
+- [x] Task 3.1: Update `charting.py` to overlay Entry, SL, and TP horizontal lines on the Plotly charts. ✅ Done: full-width dashed guides with priced labels for Entry / Stop / TP1 / TP2 drawn from the `PatternMatch.risk` block (guarded — only actionable setups get them). Verified `_figure()` emits 4 risk hlines.
+- [x] Task 3.2: Implement logic to export a static image (e.g., PNG) of the chart to be used for Telegram, alongside the interactive HTML. ✅ Done: `save_chart_png()` reuses `_figure()` and exports via `kaleido` 1.4.0 (installed in the venv by design decision — cross-platform/easiest=most robust, survives the Phase 6 cloud move; user opted "I decide → most robust"). `bulk_scanner.py` now writes `<TICKER>.png` next to `<TICKER>.html`. `charting.py` self-test passes (HTML + PNG non-empty).
 
 ## Phase 4: AI Fundamental Context (Tavily)
 - [ ] Task 4.1: Create `news_agent.py`. *(Zero new deps ✅)*
