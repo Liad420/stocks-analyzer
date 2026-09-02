@@ -1,0 +1,58 @@
+name: daily-scan
+
+# Two runs a day, matching SCAN_TIMES=15:00,23:05 (Israel local = IDT/UTC+3):
+#   12:00 UTC = 15:00 IDT - morning brief, before the US open
+#   20:05 UTC = 23:05 IDT - right after the US close
+# GitHub cron drifts a few minutes; fine for an end-of-day scanner.
+# DST note: in winter (IST=UTC+2) shift these by -1h if precision matters.
+on:
+  schedule:
+    - cron: "0 12 * * 1-5"
+    - cron: "5 20 * * 1-5"
+  workflow_dispatch: {}   # manual "Run workflow" button
+
+permissions:
+  contents: write         # needed to commit the cooldown db back
+
+concurrency:
+  group: daily-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      # tradingview-mcp is a public package - installed straight from GitHub;
+      # bulk_scanner falls back to sys.executable when its local venv is absent.
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install "git+https://github.com/atilaahmettaner/tradingview-mcp"
+          kaleido_get_chrome || true   # browser for static chart PNG export
+
+      - name: Write .env from repo secrets
+        run: |
+          cat > .env <<EOF
+          TELEGRAM_BOT_TOKEN=${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID=${{ secrets.TELEGRAM_CHAT_ID }}
+          TAVILY_API_KEY=${{ secrets.TAVILY_API_KEY }}
+          EOF
+
+      - name: Run scan + alerts
+        run: python main.py
+
+      - name: Persist cooldown database
+        run: |
+          git config user.name "scan-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add -f scanner_results.db   # *.db is gitignored; the cooldown
+          git diff --cached --quiet || git commit -m "chore: update cooldown db [skip ci]"
+          git push
