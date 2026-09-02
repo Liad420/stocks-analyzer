@@ -28,6 +28,7 @@ import charting
 from database import Database
 from news_agent import summarize_news
 from notifier import send_alert, send_text
+from watchlists import get_watchlist
 
 load_dotenv()
 
@@ -120,11 +121,17 @@ def main() -> None:
                     help="log alerts without sending or writing cooldown")
     ap.add_argument("--tickers",
                     help="comma-separated universe override, e.g. AAPL,NVDA")
+    ap.add_argument("--watchlist",
+                    help="dynamic screener watchlist name (pullback | highvol) "
+                         "— resolved live from TradingView each run")
     args = ap.parse_args()
 
     setup_logging()
     tickers = ([t.strip().upper() for t in args.tickers.split(",")]
                if args.tickers else None)
+    if tickers is None and args.watchlist:
+        tickers = get_watchlist(args.watchlist)
+        log.info("watchlist %r resolved: %d tickers", args.watchlist, len(tickers))
     if tickers is None:
         # WATCHLIST in .env (comma-separated) = persistent small universe;
         # unset/empty -> full top-100 screener universe.
