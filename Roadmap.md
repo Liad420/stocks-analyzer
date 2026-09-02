@@ -19,8 +19,8 @@
 - [x] Task 3.2: Implement logic to export a static image (e.g., PNG) of the chart to be used for Telegram, alongside the interactive HTML. ✅ Done: `save_chart_png()` reuses `_figure()` and exports via `kaleido` 1.4.0 (installed in the venv by design decision — cross-platform/easiest=most robust, survives the Phase 6 cloud move; user opted "I decide → most robust"). `bulk_scanner.py` now writes `<TICKER>.png` next to `<TICKER>.html`. `charting.py` self-test passes (HTML + PNG non-empty).
 
 ## Phase 4: AI Fundamental Context (Tavily)
-- [ ] Task 4.1: Create `news_agent.py`. *(Zero new deps ✅)*
-- [ ] Task 4.2: Integrate Tavily MCP to fetch recent news for a ticker when a pattern is found, returning a 2-sentence summary. *⚠️ Blocked: Tavily is available to Cline directly, but NOT configured as an MCP server in `cline_mcp_settings.json` — for the bot to call Tavily autonomously we need either a Tavily API key in `.env` (call REST API via `requests`, already installed) or a Tavily MCP server entry. Decide with user.*
+- [x] Task 4.1: Create `news_agent.py`. ✅ Done: `summarize_news(ticker) -> {'summary', 'url'} | None` via Tavily REST (`requests`, already installed; zero new deps). One API call with `include_answer=True`, `topic=news`, 7-day window; answer trimmed to 2 sentences (`_two_sentences`, unit-verified). Graceful degradation — missing key / network errors / empty answers log a warning and return `None` so a news failure never kills a scan. Self-test in `__main__` (skip-path verified without key).
+- [ ] Task 4.2: Integrate Tavily to fetch recent news for a ticker when a pattern is found, returning a 2-sentence summary. 🟡 Code complete (`news_agent.py`), **live end-to-end test pending**: user must add a real `TAVILY_API_KEY` to `.env` (never committed), then run `news_agent.py` self-test. Final wiring into the alert flow happens in Task 6.1 (`app.py` connects Scanner → News Agent → Notifier).
 
 ## Phase 5: Telegram Integration
 - [ ] Task 5.1: Create `notifier.py`. *(Zero new deps if using plain `requests` against the Telegram Bot HTTP API ✅ — `python-telegram-bot` library optional, ask user.)*
