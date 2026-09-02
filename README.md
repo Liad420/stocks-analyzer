@@ -63,3 +63,7 @@ progress; Phase 7 (alert performance tracking) planned.
 
 **Disclaimer:** educational tool, not financial advice. All analysis is
 informational only — do your own research before trading.
+
+## Watchlist
+
+Set `WATCHLIST=AAPL,NVDA,...` in `.env` to scan your own list (used by every run, `--loop` included). Leave it empty to scan the full top-100 US stock universe via the screener. `--tickers` overrides both for a single run.

@@ -125,6 +125,12 @@ def main() -> None:
     setup_logging()
     tickers = ([t.strip().upper() for t in args.tickers.split(",")]
                if args.tickers else None)
+    if tickers is None:
+        # WATCHLIST in .env (comma-separated) = persistent small universe;
+        # unset/empty -> full top-100 screener universe.
+        tickers = ([t.strip().upper() for t in
+                    os.getenv("WATCHLIST", "").split(",") if t.strip()]
+                   or None)
 
     if not args.loop:
         run_once(args.dry_run, tickers)
