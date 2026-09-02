@@ -222,13 +222,17 @@ async def scan_ticker(session: ClientSession, ticker: str) -> dict:
     return {"ticker": ticker, "price": price, "candles": candles, **verdict}
 
 
-async def run_scan() -> tuple[list[dict], list[dict]]:
-    """Scan the whole universe through a single MCP server session."""
+async def run_scan(universe: list[str] | None = None) -> tuple[list[dict], list[dict]]:
+    """Scan the whole universe through a single MCP server session.
+
+    ``universe`` overrides the auto-fetched screener universe (used by
+    main.py's --tickers flag for small/test runs).
+    """
     params = _server_params()
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            universe = await fetch_universe(session)
+            universe = universe or await fetch_universe(session)
             sem = asyncio.Semaphore(MAX_CONCURRENT)
 
             async def _bounded(t: str) -> dict:

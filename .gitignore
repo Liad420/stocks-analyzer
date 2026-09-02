@@ -11,3 +11,7 @@ __pycache__/
 
 # Generated charts
 charts/
+
+# Runtime logs
+logs/
+

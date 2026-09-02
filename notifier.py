@@ -103,6 +103,25 @@ def send_alert(ticker: str, pattern: str, status: str = "FOUND",
     return ok
 
 
+def send_text(text: str) -> bool:
+    """Plain administrative message — used for self-monitoring alerts."""
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        log.warning("Telegram not configured — admin message not sent: %s", text)
+        return False
+    try:
+        resp = requests.post(
+            API_BASE.format(token=token, method="sendMessage"),
+            json={"chat_id": chat_id, "text": text[:4096]},
+            timeout=REQUEST_TIMEOUT)
+        resp.raise_for_status()
+        return resp.json().get("ok", False)
+    except (requests.RequestException, ValueError) as exc:
+        log.warning("Telegram admin message failed: %s", exc)
+        return False
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO,
                         format="%(levelname)s %(name)s: %(message)s")
