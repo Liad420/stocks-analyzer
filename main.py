@@ -1,13 +1,21 @@
 """
-main.py — autonomous entry point (Phase 6)
+main.py — autonomous entry point (Phase 8)
 ==========================================
-Connects Scanner -> Database (cooldown) -> News Agent -> Notifier into one
-unattended run, plus an optional scheduling loop.
+Connects Scanner -> Watchlist DB -> Telegram bot into a two-stage pipeline:
+
+  discover_cycle  — every detection is UPSERTED silently into the
+                    pattern_watchlist (PENDING). ONE digest message per scan
+                    lists the new setups; no per-ticker alert spam.
+  monitor_cycle   — only ARMED setups are watched: close >= breakout fires a
+                    BREAKOUT alert (+ marks TRIGGERED), close <= stop marks
+                    INVALIDATED, stale rows expire. Telegram bot commands
+                    (/arm /dismiss — telegram_bot.py, Task 8.4) move rows
+                    from PENDING to ARMED.
 
 Usage (run with the tradingview-mcp venv python):
-    python main.py                          # one scan + alert cycle
+    python main.py                          # one discover + monitor cycle
     python main.py --loop                   # weekdays at SCAN_TIME, forever
-    python main.py --dry-run                # log alerts, send/write nothing
+    python main.py --dry-run                # log actions, send/write nothing
     python main.py --tickers AAPL,NVDA      # small universe (also the test path)
 
 Config (.env): SCAN_TIME="16:05" local time, after the US close (optional).
@@ -16,18 +24,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import time
 from datetime import datetime, timedelta
 
 from dotenv import load_dotenv
+from mcp import ClientSession
+from mcp.client.stdio import stdio_client
 
 import bulk_scanner
-import charting
 from database import Database
-from news_agent import summarize_news
-from notifier import send_alert, send_text
+from notifier import send_alert, send_digest, send_text
 from watchlists import get_watchlist
 
 load_dotenv()
@@ -79,35 +88,123 @@ def next_run(now: datetime) -> datetime:
     return best
 
 
-def alert_cycle(relevant: list[dict], dry_run: bool, db: Database) -> int:
-    """Alert every FOUND pattern not in cooldown. Returns alerts sent."""
-    sent = 0
+def discover_cycle(relevant: list[dict], dry_run: bool, db: Database) -> int:
+    """Silent discovery: upsert detections into pattern_watchlist + 1 digest.
+
+    FOUND and DEVELOPING rows both land in the watchlist (DEVELOPING marked
+    "forming" in the digest). Re-detections only refresh levels and never
+    re-digest. Returns the number of NEW setups digested.
+    """
+    fresh: list[dict] = []
+    if dry_run:
+        # Read-only: report what WOULD be digested without writing anything.
+        for r in sorted(relevant, key=lambda x: x["ticker"]):
+            if r.get("match") is None:
+                continue
+            if not db.watch_exists(r["ticker"], r["pattern"]):
+                log.info("(dry-run) would digest %s %s (%s) @ $%s",
+                         r["ticker"], r["pattern"], r["status"], r.get("price"))
+                fresh.append(r["ticker"])
+        log.info("discover: %d new setup(s) (dry-run)", len(fresh))
+        return len(fresh)
     for r in sorted(relevant, key=lambda x: x["ticker"]):
-        if r["status"] != "FOUND" or r.get("match") is None:
-            continue                       # DEVELOPING stays chart-only, no spam
-        ticker, pattern = r["ticker"], r["pattern"]
-        if db.is_in_cooldown(ticker, pattern):
-            log.info("%s %s — in cooldown, skipped", ticker, pattern)
+        if r.get("match") is None:
             continue
-        risk = getattr(r["match"], "risk", None)
-        if dry_run:
-            log.info("(dry-run) would alert %s %s @ $%s risk=%s",
-                     ticker, pattern, r.get("price"), bool(risk))
+        risk = getattr(r["match"], "risk", None) or {}
+        is_new = db.upsert_watch(r["ticker"], r["pattern"], r.get("price"),
+                                 risk, r.get("details"), r["status"])
+        if is_new:
+            fresh.append({"ticker": r["ticker"], "pattern": r["pattern"],
+                          "price": r.get("price"), "risk": risk,
+                          "status": r["status"]})
+    if not fresh:
+        log.info("discover: %d detection(s), nothing new", len(relevant))
+        return 0
+    if not send_digest(fresh):
+        log.warning("digest not delivered — setups stay PENDING in the DB")
+        return 0
+    for d in fresh:                    # keep the relevant_patterns history
+        db.log_pattern(d["ticker"], d["price"], d["pattern"], d["status"],
+                       "watchlist", {})
+    log.info("discover: %d new setup(s) digested", len(fresh))
+    return len(fresh)
+
+
+async def fetch_closes(tickers: list[str]) -> dict[str, float]:
+    """Latest daily close for the ARMED tickers only — one MCP session.
+
+    Only ever called with the handful of armed symbols, never the universe.
+    """
+    closes: dict[str, float] = {}
+    params = bulk_scanner._server_params()
+    async with stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            for t in tickers:
+                try:
+                    candles = await bulk_scanner.fetch_daily_history(session, t)
+                    if candles:
+                        closes[t] = candles[-1]["close"]
+                except Exception as exc:
+                    log.warning("monitor: candle fetch failed for %s: %s",
+                                t, exc)
+    return closes
+
+
+def monitor_cycle(db: Database, dry_run: bool) -> int:
+    """Close-based backstop for ARMED setups (Phase 8).
+
+    close >= breakout -> BREAKOUT alert -> TRIGGERED (cooldown dedupes the
+    alert; the row closes regardless so it can never alert twice).
+    close <= stop     -> INVALIDATED + one quiet notice.
+    stale armed rows  -> EXPIRED via expire_stale.
+    Returns the number of BREAKOUT alerts sent.
+    """
+    armed = db.list_armed()
+    if not armed:
+        return 0
+    tickers = sorted({r["ticker"] for r in armed})
+    log.info("monitor: watching %d armed setup(s): %s",
+             len(armed), ", ".join(tickers))
+    closes = asyncio.run(fetch_closes(tickers))
+    sent = 0
+    for row in armed:
+        ticker, pattern = row["ticker"], row["pattern"]
+        close = closes.get(ticker)
+        if close is None:
             continue
-        news = summarize_news(ticker)
-        png = None
-        if r.get("candles"):
-            try:
-                png = charting.save_chart_png(ticker, r["candles"], r["match"])
-            except Exception as exc:
-                log.warning("chart PNG failed for %s: %s", ticker, exc)
-        if send_alert(ticker, pattern, r["status"], r.get("price"),
-                      risk, news, png):
-            db.record_alert(ticker, pattern)
-            db.log_pattern(ticker, r.get("price"), pattern, r["status"],
-                           r["reason"], r.get("details"))
-            sent += 1
-            time.sleep(ALERT_PAUSE_SEC)    # Telegram throttle headroom
+        # ponytail: monitor alerts are text-only (no chart PNG) — the PNG
+        # pipeline needs the live PatternMatch; the discover digest already
+        # showed the chart setup. Upgrade path: re-run evaluate_ticker here.
+        if row["breakout_level"] is not None \
+                and close >= row["breakout_level"]:
+            risk = json.loads(row["risk_json"] or "{}")
+            if db.is_in_cooldown(ticker, pattern):
+                log.info("monitor: %s %s breakout already alerted today",
+                         ticker, pattern)
+            elif dry_run:
+                log.info("(dry-run) would alert BREAKOUT %s %s — "
+                         "close $%.2f >= breakout $%.2f",
+                         ticker, pattern, close, row["breakout_level"])
+            elif send_alert(ticker, pattern, "BREAKOUT", close, risk):
+                db.record_alert(ticker, pattern)
+                sent += 1
+                time.sleep(ALERT_PAUSE_SEC)
+            db.mark_triggered(ticker, pattern, close)   # close it for good
+            log.info("monitor: %s %s TRIGGERED at $%.2f", ticker, pattern, close)
+        elif row["stop_loss"] is not None and close <= row["stop_loss"]:
+            log.info("monitor: %s %s INVALIDATED — close $%.2f <= stop $%.2f",
+                     ticker, pattern, close, row["stop_loss"])
+            if db.mark_invalidated(ticker, pattern, close) and not dry_run:
+                send_text(f"ℹ️ <b>{ticker}</b> {pattern} invalidated — "
+                          f"close ${close:,.2f} fell below stop "
+                          f"${row['stop_loss']:,.2f}. Disarmed.")
+
+    for ticker, pattern in db.expire_stale():
+        log.info("monitor: %s %s EXPIRED (stale)", ticker, pattern)
+        if not dry_run:
+            send_text(f"ℹ️ <b>{ticker}</b> {pattern} expired — armed too "
+                      f"long without a breakout. Disarmed.")
     return sent
 
 
@@ -117,8 +214,11 @@ def run_once(dry_run: bool = False, tickers: list[str] | None = None) -> None:
     log.info("scan done: %d relevant / %d irrelevant",
              len(relevant), len(irrelevant))
     with Database() as db:
-        n = alert_cycle(relevant, dry_run, db)
-    log.info("%d alert(s) %s", n, "would send (dry-run)" if dry_run else "sent")
+        fresh = discover_cycle(relevant, dry_run, db)
+        breakouts = monitor_cycle(db, dry_run)
+    log.info("discover: %d new setup(s)%s — monitor: %d breakout(s)%s",
+             fresh, " (dry-run)" if dry_run else "",
+             breakouts, " (dry-run)" if dry_run else "")
 
 
 def main() -> None:

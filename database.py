@@ -242,6 +242,15 @@ class Database:
             logger.error("Failed to upsert watch %s/%s: %s", ticker, pattern, exc)
             return False
 
+    def watch_exists(self, ticker: str, pattern: str) -> bool:
+        """Read-only freshness check — used by dry-run (no writes allowed)."""
+        try:
+            return self.conn.execute(
+                "SELECT 1 FROM pattern_watchlist WHERE ticker = ? AND pattern = ?",
+                (ticker.upper(), pattern)).fetchone() is not None
+        except sqlite3.Error:
+            return False
+
     def _watch_rows(self, where: str, params: tuple = (),
                     order: str = "detected_at DESC",
                     limit: int | None = None) -> list:
@@ -442,6 +451,8 @@ if __name__ == "__main__":
         assert row["ticker"] == "NVDA" and row["state"] == "PENDING"
         assert row["breakout_level"] == 530.10 and row["detected_price"] == 514.00
         assert row["tp2"] == 590.10
+        assert db.watch_exists("NVDA", "Cup & Handle")
+        assert not db.watch_exists("NVDA", "Nope")
 
         assert db.arm("NVDA") and not db.arm("NVDA")   # second arm is a no-op
         assert len(db.list_armed()) == 1
