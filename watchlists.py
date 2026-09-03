@@ -6,6 +6,11 @@ the TradingView MCP server wraps) so the filtering runs server-side at
 TradingView instead of us downloading indicators and computing them.
 
 Watchlists:
+  main      — the primary daily list (Task 8.9): price > 5$, price above
+              50 & 150 & 200 SMA, price below the 20 SMA (the dip),
+              RSI(14) cooled into 40-60, 10d avg volume > 500K.
+              (Same idea as pullback but without requiring the
+              SMA50 > SMA150 > SMA200 stacked uptrend.)
   pullback  — O'Neil-style pullback in an uptrend:
               price > 5$, 10d avg volume > 500K, price above 50 & 150 & 200 SMA,
               50 SMA above 150 SMA above 200 SMA (healthy uptrend),
@@ -36,6 +41,20 @@ _BASE = [
 
 # name -> (extra filters, order_by column, descending)
 WATCHLISTS: dict[str, tuple[list, str, bool]] = {
+    # Task 8.9: the user's primary screener — uptrend pullback candidates
+    # without the strict SMA-stacking requirement.
+    "main": (
+        _BASE + [
+            col("average_volume_10d_calc") > 500_000,
+            col("close") > col("SMA50"),
+            col("close") > col("SMA150"),
+            col("close") > col("SMA200"),
+            col("close") < col("SMA20"),  # the dip
+            col("RSI").between(40, 60),
+        ],
+        "market_cap_basic",
+        True,
+    ),
     "pullback": (
         _BASE + [
             col("average_volume_10d_calc") > 500_000,

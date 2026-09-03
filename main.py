@@ -260,10 +260,20 @@ def main() -> None:
         log.info("watchlist %r resolved: %d tickers", args.watchlist, len(tickers))
     if tickers is None:
         # WATCHLIST in .env (comma-separated) = persistent small universe;
-        # unset/empty -> full top-100 screener universe.
+        # Task 8.9: unset/empty -> the "main" screener (uptrend pullback
+        # candidates) instead of the raw top-100; screener failure falls
+        # back to the full top-100 universe.
         tickers = ([t.strip().upper() for t in
                     os.getenv("WATCHLIST", "").split(",") if t.strip()]
                    or None)
+        if tickers is None:
+            try:
+                tickers = get_watchlist("main")
+                log.info("main screener resolved: %d tickers "
+                         "(set WATCHLIST in .env to override)", len(tickers))
+            except Exception as exc:
+                log.warning("main screener failed (%s) — "
+                            "falling back to full top-100 universe", exc)
 
     if not args.loop:
         run_once(args.dry_run, tickers)
