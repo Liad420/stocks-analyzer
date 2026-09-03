@@ -1,0 +1,257 @@
+"""
+telegram_bot.py — approval workflow commands (Phase 8, Task 8.4)
+================================================================
+Telegram command listener via getUpdates long-polling (plain requests, zero
+new deps). Lets you review detections from your phone:
+
+    /list                pending setups awaiting a decision (with levels)
+    /arm <TICKER...>     PENDING -> ARMED (watch for breakout)
+    /dismiss <TICKER...> PENDING -> DISMISSED (ignore)
+    /armed               currently armed setups
+    /history             recent TRIGGERED / INVALIDATED / EXPIRED results
+    /help                this text
+
+Only the whitelisted chat may issue commands.
+
+Config (.env):
+  TELEGRAM_BOT_TOKEN  required — from @BotFather (/newbot)
+  TELEGRAM_CHAT_ID    required — your chat id (same as notifier.py)
+
+Run:
+    python telegram_bot.py --serve     # listener loop (Ctrl+C to stop)
+    python telegram_bot.py             # self-test, then exit
+
+Self-check:  "tradingview-mcp\\.venv\\Scripts\\python.exe" telegram_bot.py
+  * no token/chat id -> prints how to configure, exits 0
+  * both set         -> offline command tests on a throwaway DB + a live
+                        "bot online" message, then exits (loop not started)
+"""
+from __future__ import annotations
+
+import html
+import logging
+import os
+import sys
+import time
+
+import requests
+from dotenv import load_dotenv
+
+from database import Database
+
+load_dotenv()
+
+API_BASE = "https://api.telegram.org/bot{token}/{method}"
+REQUEST_TIMEOUT = 15       # plain HTTP fail-fast
+LONG_POLL_TIMEOUT = 25     # getUpdates long-poll window (seconds)
+
+log = logging.getLogger("bot")
+
+HELP = (
+    "🤖 <b>Stocks Analyzer bot</b>\n"
+    "/list — pending setups awaiting your decision\n"
+    "/arm AAPL [MSFT ...] — arm setups (watch for breakout)\n"
+    "/dismiss AAPL [MSFT ...] — ignore pending setups\n"
+    "/armed — currently armed setups\n"
+    "/history — recent triggered/invalidated/expired results"
+)
+
+
+def _esc(text) -> str:
+    """Escape for Telegram HTML parse mode (None-safe)."""
+    return html.escape(str(text)) if text is not None else ""
+
+
+# ----------------------------------------------------------------------------
+# Formatting helpers
+# ----------------------------------------------------------------------------
+def _fmt_row(row) -> str:
+    """One-line setup summary with the stored risk levels."""
+    price = (f" @ ${row['detected_price']:,.2f}"
+             if row["detected_price"] is not None else "")
+    head = f"\n📈 <b>{_esc(row['ticker'])}</b> — {_esc(row['pattern'])}{price}"
+    if row["breakout_level"] is None:
+        return head
+    bits = [f"🎯 ≥ ${row['breakout_level']:,.2f}"]
+    if row["stop_loss"] is not None:
+        bits.append(f"🛑 ${row['stop_loss']:,.2f}")
+    if row["tp1"] is not None:
+        bits.append(f"✅ ${row['tp1']:,.2f}")
+    if row["tp2"] is not None:
+        bits.append(f"🚀 ${row['tp2']:,.2f}")
+    return head + "\n  " + " | ".join(bits)
+
+
+def fmt_pending(rows) -> str:
+    if not rows:
+        return "📭 No pending setups — everything is decided."
+    body = "\n".join(_fmt_row(r) for r in rows)
+    return f"📋 <b>{len(rows)} pending setup(s)</b> — /arm or /dismiss:\n{body}"
+
+
+def fmt_armed(rows) -> str:
+    if not rows:
+        return "🔭 Nothing armed — /list to see pending setups."
+    body = "\n".join(_fmt_row(r) for r in rows)
+    return f"🔭 <b>{len(rows)} armed setup(s)</b> (breakout watch):\n{body}"
+
+
+def fmt_history(rows) -> str:
+    if not rows:
+        return "🗂 No closed setups yet."
+    out = []
+    emoji = {"TRIGGERED": "🚀", "INVALIDATED": "🛑", "EXPIRED": "⌛"}
+    for r in rows:
+        closed = (f" @ ${r['closed_price']:,.2f}"
+                  if r["closed_price"] is not None else "")
+        out.append(f"{emoji.get(r['state'], '•')} <b>{_esc(r['ticker'])}</b> "
+                   f"{_esc(r['pattern'])} → {r['state']}{closed}")
+    return "🗂 <b>Recent results</b>:\n" + "\n".join(out)
+
+
+# ----------------------------------------------------------------------------
+# Command handling (pure DB work — unit-testable, no network)
+# ----------------------------------------------------------------------------
+def handle_command(text: str, db: Database) -> str:
+    """Parse one bot message and return the reply text (HTML)."""
+    parts = text.strip().split()
+    if not parts:
+        return HELP
+    cmd, args = parts[0].lower(), [a.upper().strip(",") for a in parts[1:]]
+
+    if cmd in ("/start", "/help"):
+        return HELP
+
+    if cmd == "/list":
+        return fmt_pending(db.list_pending())
+
+    if cmd == "/armed":
+        return fmt_armed(db.list_armed())
+
+    if cmd == "/history":
+        return fmt_history(db.list_history(limit=10))
+
+    if cmd in ("/arm", "/dismiss"):
+        if not args:
+            return f"Usage: {cmd} TICKER [TICKER ...]\n(TIP: /list first)"
+        verb = "armed" if cmd == "/arm" else "dismissed"
+        fn = db.arm if cmd == "/arm" else db.dismiss
+        lines = []
+        for ticker in args:
+            ok = fn(ticker)              # arms/dismisses every PENDING row
+            lines.append(("✅" if ok else "⚠️")
+                         + f" {ticker} — "
+                         + (verb if ok else "no pending setup found"))
+        return "\n".join(lines)
+
+    return f"Unknown command <b>{_esc(cmd)}</b>.\n\n{HELP}"
+
+
+# ----------------------------------------------------------------------------
+# Telegram transport + listener loop
+# ----------------------------------------------------------------------------
+def _send(token: str, chat_id: str, text: str) -> bool:
+    try:
+        resp = requests.post(
+            API_BASE.format(token=token, method="sendMessage"),
+            json={"chat_id": chat_id, "text": text[:4096],
+                  "parse_mode": "HTML"},
+            timeout=REQUEST_TIMEOUT)
+        resp.raise_for_status()
+        return resp.json().get("ok", False)
+    except (requests.RequestException, ValueError) as exc:
+        log.warning("bot reply failed: %s", exc)
+        return False
+
+
+def run_listener() -> None:
+    """Long-poll getUpdates forever; whitelist-check, mutate DB, reply."""
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        log.error("TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID not set — "
+                  "cannot start the bot listener")
+        return
+    offset = 0
+    log.info("bot listener started (whitelisted chat %s, Ctrl+C to stop)",
+             chat_id)
+    while True:
+        try:
+            resp = requests.get(
+                API_BASE.format(token=token, method="getUpdates"),
+                params={"offset": offset, "timeout": LONG_POLL_TIMEOUT},
+                timeout=REQUEST_TIMEOUT + LONG_POLL_TIMEOUT)
+            resp.raise_for_status()
+            for upd in resp.json().get("result", []):
+                offset = upd["update_id"] + 1
+                msg = upd.get("message")
+                if not msg or "text" not in msg:
+                    continue
+                if str(msg["chat"]["id"]) != str(chat_id):
+                    log.warning("ignored message from unauthorized chat %s",
+                                msg["chat"]["id"])
+                    continue
+                with Database() as db:
+                    reply = handle_command(msg["text"], db)
+                _send(token, chat_id, reply)
+        except (requests.RequestException, ValueError) as exc:
+            log.warning("getUpdates failed: %s", exc)
+            time.sleep(5)
+
+
+# ---------------------------------------------------------------------------
+# Self-test / entry: python telegram_bot.py
+# ---------------------------------------------------------------------------
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO,
+                        format="%(levelname)s %(name)s: %(message)s")
+    if "--serve" in sys.argv:          # standalone listener entry (Task 8.5
+        run_listener()                 # wires it into main.py --loop too)
+        raise SystemExit(0)
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    if not token:
+        print("telegram_bot.py self-test: SKIPPED — TELEGRAM_BOT_TOKEN not "
+              "set.\nMessage @BotFather on Telegram -> /newbot -> paste the "
+              "token into .env (TELEGRAM_BOT_TOKEN=..., TELEGRAM_CHAT_ID=...),"
+              " then re-run.")
+        raise SystemExit(0)
+    if not os.getenv("TELEGRAM_CHAT_ID"):
+        print("telegram_bot.py self-test: BLOCKED — TELEGRAM_CHAT_ID not set."
+              "\nRun notifier.py once (it auto-detects your chat id) or add "
+              "TELEGRAM_CHAT_ID=<id> to .env.")
+        raise SystemExit(0)
+
+    # Offline command tests on a throwaway DB — proves parsing + DB mutations.
+    test_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "_bot_selftest.db")
+    if os.path.exists(test_path):
+        os.remove(test_path)
+    with Database(test_path) as db:
+        db.upsert_watch("NVDA", "Cup & Handle", 229.88,
+                        {"entry": 240.00, "stop_loss": 220.00,
+                         "take_profit_1": 260.00, "take_profit_2": 280.00})
+        db.upsert_watch("AAPL", "Flat Base", 326.96,
+                        {"entry": 335.00, "stop_loss": 310.00,
+                         "take_profit_1": 355.00, "take_profit_2": 370.00})
+        assert "/arm" in handle_command("/help", db)
+        assert "2 pending" in handle_command("/list", db)
+        reply = handle_command("/arm NVDA", db)
+        assert "✅ NVDA" in reply, reply
+        assert db.list_armed()[0]["ticker"] == "NVDA"
+        assert db.list_pending()[0]["ticker"] == "AAPL"
+        reply = handle_command("/dismiss AAPL", db)
+        assert "✅ AAPL" in reply, reply
+        assert db.list_pending() == []
+        assert "No closed" in handle_command("/history", db)
+        assert "⚠️ NOPE" in handle_command("/arm NOPE", db)
+        assert "Unknown command" in handle_command("/frobnicate", db)
+    os.remove(test_path)
+    print("telegram_bot.py self-test: command handling ALL CHECKS PASSED")
+
+    assert _send(token, os.getenv("TELEGRAM_CHAT_ID", ""),
+                 "🤖 Stocks Analyzer bot is online — send /help"), \
+        "Telegram live send failed — check token/chat id"
+    print("telegram_bot.py self-test: ALL CHECKS PASSED "
+          "(bot online message delivered — start the listener via main.py "
+          "--loop or python telegram_bot.py)")
+
