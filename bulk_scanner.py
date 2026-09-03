@@ -250,6 +250,18 @@ async def run_scan(universe: list[str] | None = None) -> tuple[list[dict], list[
                       flush=True)
 
     results = list(results)
+    # Fail loudly when the data layer is broken: every scan_ticker error comes
+    # back as status "ERROR" (counted as irrelevant). A green run with 0 alerts
+    # must never be caused by silently failing MCP fetches (e.g. the vendored
+    # server missing a tool the scanner calls).
+    errors = sum(1 for r in results if r["status"] == "ERROR")
+    if results and errors == len(results):
+        raise RuntimeError(
+            f"all {len(results)} ticker fetches failed — MCP server/tool "
+            f"unavailable (sample error: {results[0]['reason']})")
+    if results and errors / len(results) >= 0.25:
+        print(f"  WARNING: {errors}/{len(results)} ticker fetches failed "
+              f"— data layer may be degraded\n", flush=True)
     relevant = [r for r in results if r["status"] in ("FOUND", "DEVELOPING")]
     irrelevant = [r for r in results if r["status"] not in ("FOUND", "DEVELOPING")]
     return relevant, irrelevant

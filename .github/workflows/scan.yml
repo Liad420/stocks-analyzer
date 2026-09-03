@@ -30,12 +30,14 @@ jobs:
           python-version: "3.13"
           cache: pip
 
-      # tradingview-mcp is a public package - installed straight from GitHub;
-      # bulk_scanner falls back to sys.executable when its local venv is absent.
+      # The scanner depends on a CUSTOMIZED tradingview-mcp (the daily_price_history
+      # tool lives in vendor/tradingview-mcp — it does not exist in upstream
+      # atilaahmettaner/tradingview-mcp, which would make every ticker fetch fail
+      # and produce silent "0 relevant" scans). Install the vendored fork.
       - name: Install dependencies
         run: |
           pip install -r requirements.txt
-          pip install "git+https://github.com/atilaahmettaner/tradingview-mcp"
+          pip install ./vendor/tradingview-mcp
           kaleido_get_chrome || true   # browser for static chart PNG export
 
       - name: Write .env from repo secrets
