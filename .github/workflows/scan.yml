@@ -53,6 +53,13 @@ jobs:
         run: |
           git config user.name "scan-bot"
           git config user.email "actions@users.noreply.github.com"
+          # main may move while the scan runs (another scan or a human push),
+          # which makes a plain `git push` fail with "fetch first". Instead:
+          # snapshot our db, fast-forward to origin/main, re-apply, push.
+          cp scanner_results.db /tmp/scanner_results.db
+          git fetch origin main
+          git reset --hard origin/main
+          cp /tmp/scanner_results.db scanner_results.db
           git add -f scanner_results.db   # *.db is gitignored; the cooldown
           git diff --cached --quiet || git commit -m "chore: update cooldown db [skip ci]"
           git push
