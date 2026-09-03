@@ -42,8 +42,11 @@ from database import Database
 load_dotenv()
 
 API_BASE = "https://api.telegram.org/bot{token}/{method}"
-REQUEST_TIMEOUT = 15       # plain HTTP fail-fast
+REQUEST_TIMEOUT = 15       # plain HTTP fail-fast (sendMessage)
 LONG_POLL_TIMEOUT = 25     # getUpdates long-poll window (seconds)
+# Read budget for getUpdates: the long-poll answers at ~LONG_POLL_TIMEOUT, so
+# allow headroom for slow networks instead of surfacing benign timeouts (8.8).
+POLL_READ_TIMEOUT = LONG_POLL_TIMEOUT + 15
 
 log = logging.getLogger("bot")
 
@@ -180,7 +183,7 @@ def run_listener() -> None:
             resp = requests.get(
                 API_BASE.format(token=token, method="getUpdates"),
                 params={"offset": offset, "timeout": LONG_POLL_TIMEOUT},
-                timeout=REQUEST_TIMEOUT + LONG_POLL_TIMEOUT)
+                timeout=POLL_READ_TIMEOUT)
             resp.raise_for_status()
             for upd in resp.json().get("result", []):
                 offset = upd["update_id"] + 1
@@ -194,6 +197,10 @@ def run_listener() -> None:
                 with Database() as db:
                     reply = handle_command(msg["text"], db)
                 _send(token, chat_id, reply)
+        except requests.Timeout:
+            # Task 8.8: the long-poll occasionally outlives the read budget —
+            # expected, nothing lost, retry on the next cycle quietly.
+            log.debug("getUpdates poll timed out — retrying")
         except (requests.RequestException, ValueError) as exc:
             log.warning("getUpdates failed: %s", exc)
             time.sleep(5)
