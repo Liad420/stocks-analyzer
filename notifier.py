@@ -38,18 +38,30 @@ def _esc(text) -> str:
 def format_alert(ticker: str, pattern: str, status: str = "FOUND",
                  price: float | None = None, risk: dict | None = None,
                  news: dict | None = None) -> str:
-    """Build the HTML alert text: ticker, pattern, risk levels, news."""
+    """Build the HTML alert text: ticker, pattern, risk levels, news.
+
+    Tolerates partial risk dicts (a BREAKOUT alert may carry whatever the
+    watchlist row stored) — every field is optional.
+    """
     lines = [f"📈 <b>{_esc(ticker)}</b> — {_esc(pattern)} ({_esc(status)})"]
     if price is not None:
         lines.append(f"💰 Price: ${price:,.2f}")
     if risk:
-        lines.append(
-            f"🎯 Entry: ${risk['entry']:,.2f} | "
-            f"🛑 Stop: ${risk['stop_loss']:,.2f} ({risk['risk_pct']}%)")
-        lines.append(
-            f"✅ TP1: ${risk['take_profit_1']:,.2f} | "
-            f"🚀 TP2: ${risk['take_profit_2']:,.2f} "
-            f"(R:R {risk['reward_risk']})")
+        stop = risk.get("stop_loss")
+        if stop is not None:
+            pct = risk.get("risk_pct")
+            pct_txt = f" ({pct}%)" if pct is not None else ""
+            lines.append(f"🛑 Stop: ${stop:,.2f}{pct_txt}")
+        entry = risk.get("entry")
+        if entry is not None:
+            lines.append(f"🎯 Entry/Breakout: ${entry:,.2f}")
+        tp1, tp2 = risk.get("take_profit_1"), risk.get("take_profit_2")
+        if tp1 is not None or tp2 is not None:
+            tp1_txt = f"✅ TP1: ${tp1:,.2f}" if tp1 is not None else ""
+            tp2_txt = f"🚀 TP2: ${tp2:,.2f}" if tp2 is not None else ""
+            rr = risk.get("reward_risk")
+            rr_txt = f" (R:R {rr})" if rr is not None else ""
+            lines.append(" | ".join(x for x in (tp1_txt, tp2_txt) if x) + rr_txt)
     if news:
         lines.append(f"\n📰 {_esc(news['summary'])}")
         if news.get("url"):
@@ -101,6 +113,53 @@ def send_alert(ticker: str, pattern: str, status: str = "FOUND",
     if not ok:
         log.warning("Telegram rejected alert for %s: %s", ticker, resp.text)
     return ok
+
+
+def send_digest(detections: list[dict]) -> bool:
+    """ONE grouped message per scan listing new PENDING setups (Phase 8).
+
+    ``detections``: dicts with ticker, pattern, price, risk (the usual risk
+    dict) and optional status. Replaces the per-ticker alert spam: detection
+    is silent, this is the only discovery-stage notification the user gets.
+    Graceful degradation like send_alert — never raises.
+    """
+    if not detections:
+        return True                    # nothing to digest is not a failure
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        log.warning("TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID not set — "
+                    "skipping digest of %d setups", len(detections))
+        return False
+
+    lines = [f"🕵️ <b>{len(detections)} new setup(s) detected</b> — "
+             f"reply /arm TICKER to watch or /dismiss TICKER to ignore:"]
+    for d in sorted(detections, key=lambda x: x["ticker"]):
+        risk = d.get("risk") or {}
+        status = d.get("status") or "FOUND"
+        head = (f"\n📈 <b>{_esc(d['ticker'])}</b> — {_esc(d['pattern'])}"
+                + (" (forming)" if status != "FOUND" else "")
+                + (f" @ ${d['price']:,.2f}" if d.get("price") is not None
+                   else ""))
+        lines.append(head)
+        if risk.get("entry") is not None:
+            lines.append(
+                f"  🎯 Breakout ≥ ${risk['entry']:,.2f} | "
+                f"🛑 SL ${risk['stop_loss']:,.2f} | "
+                f"✅ TP1 ${risk['take_profit_1']:,.2f} | "
+                f"🚀 TP2 ${risk['take_profit_2']:,.2f}")
+    text = "\n".join(lines)[:4096]     # Telegram message limit
+
+    try:
+        resp = requests.post(
+            API_BASE.format(token=token, method="sendMessage"),
+            json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
+            timeout=REQUEST_TIMEOUT)
+        resp.raise_for_status()
+        return resp.json().get("ok", False)
+    except (requests.RequestException, ValueError) as exc:
+        log.warning("Telegram digest send failed: %s", exc)
+        return False
 
 
 def send_text(text: str) -> bool:
@@ -155,5 +214,13 @@ if __name__ == "__main__":
                  "reward_risk": 2.02, "rr_ok": True}
     assert send_alert("TEST", "Cup & Handle", price=512.30, risk=demo_risk), \
         "Telegram live send failed — check token/chat id"
+    assert send_digest([
+        {"ticker": "TEST", "pattern": "Cup & Handle", "price": 512.30,
+         "risk": demo_risk, "status": "FOUND"},
+        {"ticker": "TEST2", "pattern": "Bull Flag", "price": 98.10,
+         "risk": {"entry": 101.00, "stop_loss": 94.50,
+                  "take_profit_1": 108.00, "take_profit_2": 115.00},
+         "status": "DEVELOPING"},
+    ]), "digest send failed — check token/chat id"
     print("notifier.py self-test: ALL CHECKS PASSED "
-          "(test alert delivered to Telegram)")
+          "(test alert + digest delivered to Telegram)")
