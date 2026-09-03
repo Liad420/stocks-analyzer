@@ -25,13 +25,20 @@ tradingview-mcp\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```powershell
 $py = "tradingview-mcp\.venv\Scripts\python.exe"
 
+# EASIEST — the desktop control panel (no console window):
+#   double-click  "Start Stocks Analyzer.vbs"
+# Tabs: Main / Pullback / High Vol screeners + a Custom ticker box.
+# Scan any list with a button; the Telegram bot (/list /arm /dismiss)
+# stays online while the window is open (minimize = keep running).
+& $py gui.py
+
 # one scan of the full universe + charts + DB log (no alerts):
 & $py bulk_scanner.py
 
 # the autonomous bot — one alert cycle now:
 & $py main.py
 
-# the bot on a schedule (weekdays at SCAN_TIME from .env, default 16:05):
+# the bot on a schedule (weekdays at SCAN_TIMES from .env):
 & $py main.py --loop
 
 # quick test with a small universe, without sending Telegram messages:
@@ -46,12 +53,15 @@ Each module also self-tests when run directly: `database.py`, `patterns.py`,
 | Module | Role |
 |---|---|
 | `main.py` | Entry point / scheduler — wires everything together |
+| `gui.py` | Desktop control panel — per-screener tabs, custom lists, bot online |
 | `bulk_scanner.py` | Scanner engine — MCP data, universe, pattern ranking |
 | `patterns.py` | The 5 O'Neil-style detectors + risk math (scipy extrema) |
 | `charting.py` | Plotly HTML charts + PNG export (kaleido) |
 | `database.py` | SQLite — alert cooldown registry + pattern history |
+| `watchlists.py` | Live TradingView screener lists (main / pullback / highvol) |
 | `news_agent.py` | Tavily 2-sentence news summaries |
 | `notifier.py` | Telegram delivery (message + chart photo) |
+| `telegram_bot.py` | Approval commands from your phone (/list /arm /dismiss) |
 
 Data flows through the local `tradingview-mcp` server (`tradingview-mcp/`) —
 no direct external data APIs. Secrets live in `.env` (gitignored).
@@ -66,4 +76,4 @@ informational only — do your own research before trading.
 
 ## Watchlist
 
-Set `WATCHLIST=AAPL,NVDA,...` in `.env` to scan your own list (used by every run, `--loop` included). Leave it empty to scan the full top-100 US stock universe via the screener. `--tickers` overrides both for a single run.
+Set `WATCHLIST=AAPL,NVDA,...` in `.env` to scan your own list (used by every run, `--loop` included). Leave it empty to use the **`main` screener** (price > $5, above 50/150/200 SMA, below 20 SMA, RSI 40–60, 10d avg vol > 500K — resolved live from TradingView each run). `--tickers` overrides both for a single run.
