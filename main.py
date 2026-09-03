@@ -14,7 +14,8 @@ Connects Scanner -> Watchlist DB -> Telegram bot into a two-stage pipeline:
 
 Usage (run with the tradingview-mcp venv python):
     python main.py                          # one discover + monitor cycle
-    python main.py --loop                   # weekdays at SCAN_TIME, forever
+    python main.py --loop                   # weekdays at SCAN_TIMES, forever;
+                                            # + Telegram bot listener (8.5)
     python main.py --dry-run                # log actions, send/write nothing
     python main.py --tickers AAPL,NVDA      # small universe (also the test path)
 
@@ -27,6 +28,7 @@ import asyncio
 import json
 import logging
 import os
+import threading
 import time
 from datetime import datetime, timedelta
 
@@ -35,6 +37,7 @@ from mcp import ClientSession
 from mcp.client.stdio import stdio_client
 
 import bulk_scanner
+import telegram_bot
 from database import Database
 from notifier import send_alert, send_digest, send_text
 from watchlists import get_watchlist
@@ -221,6 +224,20 @@ def run_once(dry_run: bool = False, tickers: list[str] | None = None) -> None:
              breakouts, " (dry-run)" if dry_run else "")
 
 
+def _start_bot_listener() -> None:
+    """Task 8.5: run the Telegram command listener in a daemon thread so
+    /list /arm /dismiss work 24/7 between scan times. The thread opens its
+    own Database connection per command — no cross-thread sqlite handles."""
+    if not os.getenv("TELEGRAM_BOT_TOKEN") or not os.getenv("TELEGRAM_CHAT_ID"):
+        log.info("telegram bot listener disabled — TELEGRAM_BOT_TOKEN/"
+                 "TELEGRAM_CHAT_ID not set in .env")
+        return
+    threading.Thread(target=telegram_bot.run_listener,
+                     name="telegram-bot", daemon=True).start()
+    log.info("telegram bot listener started (background thread, "
+             "whitelisted chat only)")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(
         description="Automated stock scanner + Telegram alerter")
@@ -251,6 +268,14 @@ def main() -> None:
     if not args.loop:
         run_once(args.dry_run, tickers)
         return
+
+    if args.dry_run:
+        # 8.3 promise: --dry-run writes nothing — bot commands mutate the
+        # watchlist by design, so keep the listener out of dry-run loops.
+        log.info("--dry-run: telegram bot listener disabled (commands would "
+                 "write watchlist state)")
+    else:
+        _start_bot_listener()
 
     log.info("scheduler started — weekdays at %s local (Ctrl+C to stop)",
              ", ".join(SCAN_TIMES))
