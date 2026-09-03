@@ -15,3 +15,7 @@ charts/
 # Runtime logs
 logs/
 
+
+# python build artifacts (vendored tradingview-mcp)
+build/
+*.egg-info/
