@@ -98,10 +98,15 @@ async def call_tool(session: ClientSession, name: str, arguments: dict):
     return None
 
 
-async def fetch_daily_history(session: ClientSession, ticker: str) -> list[dict]:
-    """Fetch daily OHLCV candles for one ticker via the MCP server."""
+async def fetch_daily_history(session: ClientSession, ticker: str,
+                              period: str = HISTORY_PERIOD) -> list[dict]:
+    """Fetch daily OHLCV candles for one ticker via the MCP server.
+
+    period defaults to the scanner's full lookback; quote checks (Task 8.6)
+    pass a short period so the last candle doubles as a live price.
+    """
     payload = await call_tool(session, "daily_price_history",
-                              {"symbol": ticker, "period": HISTORY_PERIOD})
+                              {"symbol": ticker, "period": period})
     if not isinstance(payload, dict) or "candles" not in payload:
         raise RuntimeError(f"unexpected payload for {ticker}: {str(payload)[:200]}")
     return payload["candles"]

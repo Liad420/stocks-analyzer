@@ -10,7 +10,8 @@ A small tkinter window that drives the existing pipeline without a console:
   * "Preview" resolves a screener live so you can see its tickers first;
   * the Telegram command listener runs alongside (thread), so /list /arm
     /dismiss work from the phone while the window is open;
-  * the daily scheduler (SCAN_TIMES) keeps running while the window is open;
+  * the scheduler (SCAN_TIMES scans + MONITOR_TIMES intraday breakout
+    checks, Task 8.6) keeps running while the window is open;
   * the log panel streams every module log line (discover:, monitor:, bot:…).
 
 Run:
@@ -174,18 +175,32 @@ class App:
                          name="scheduler").start()
 
     def _scheduler_worker(self) -> None:
-        """Same behavior as main.py --loop: scan at SCAN_TIMES forever."""
+        """main.py --loop behavior in the GUI: scans at SCAN_TIMES plus the
+        Task 8.6 intraday breakout checkpoints at MONITOR_TIMES, forever."""
         universe = self._resolve_default_universe()
         while True:
-            target = main.next_run(datetime.now())
-            log.info("scheduler: next scan %s", target.strftime("%a %H:%M"))
+            target, kind = main.next_event(datetime.now())
+            log.info("scheduler: next %s %s",
+                     kind, target.strftime("%a %H:%M"))
             time.sleep(max(1.0, (target - datetime.now()).total_seconds()))
             if self.scanning:
                 log.warning("scheduler: scan already running — skipped")
-            else:
+            elif kind == "scan":
                 log.info("scheduler: running scheduled scan")
                 self._launch_scan("Scheduled", universe,
                                   self.last_scan.get("custom"))
+            else:
+                log.info("scheduler: running intraday breakout checkpoint")
+
+                def worker():
+                    with self.scan_lock:
+                        try:
+                            main.monitor_only(dry_run=False)
+                        except Exception:
+                            log.exception("breakout checkpoint failed")
+
+                threading.Thread(target=worker, daemon=True,
+                                 name="breakout-check").start()
             time.sleep(main.POLL_SEC)
 
     def _resolve_default_universe(self) -> list[str] | None:
@@ -296,11 +311,13 @@ class App:
             self.log_text.insert("end", "\n".join(lines) + "\n")
             self.log_text.see("end")
             self.log_text.config(state="disabled")
-        nxt = main.next_run(datetime.now())
+        nxt, kind = main.next_event(datetime.now())
+        label = "scan" if kind == "scan" else "breakout check"
         self.status.config(text=(
             f"Bot: {'🟢 online' if self.bot_online else '🔴 offline'}   •   "
-            f"Next scheduled scan: {nxt.strftime('%a %H:%M')}   •   "
-            f"Scan times: {', '.join(main.SCAN_TIMES)}"))
+            f"Next {label}: {nxt.strftime('%a %H:%M')}   •   "
+            f"Scans: {', '.join(main.SCAN_TIMES)}   •   Breakout checks: "
+            f"{', '.join(main.MONITOR_TIMES) or 'off'}"))
         self.root.after(500, self._drain_logs)
 
     def on_close(self) -> None:

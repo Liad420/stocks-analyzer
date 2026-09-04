@@ -39,8 +39,12 @@ $py = "tradingview-mcp\.venv\Scripts\python.exe"
 # the autonomous bot — one alert cycle now:
 & $py main.py
 
-# the bot on a schedule (weekdays at SCAN_TIMES from .env):
+# the bot on a schedule (weekdays: scans at SCAN_TIMES + intraday breakout
+# checkpoints at MONITOR_TIMES from .env):
 & $py main.py --loop
+
+# one intraday breakout checkpoint for currently ARMED setups (Task 8.6):
+& $py main.py --monitor
 
 # quick test with a small universe, without sending Telegram messages:
 & $py main.py --tickers AAPL,NVDA --dry-run
@@ -53,7 +57,7 @@ Each module also self-tests when run directly: `database.py`, `patterns.py`,
 
 | Module | Role |
 |---|---|
-| `main.py` | Entry point / scheduler — wires everything together |
+| `main.py` | Entry point / scheduler — wires everything together; intraday breakout checkpoints (8.6) |
 | `gui.py` | Desktop control panel — per-screener tabs, custom lists, bot online |
 | `bulk_scanner.py` | Scanner engine — MCP data, universe, pattern ranking |
 | `patterns.py` | The 5 O'Neil-style detectors + risk math (scipy extrema) |
