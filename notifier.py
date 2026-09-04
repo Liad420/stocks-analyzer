@@ -115,12 +115,28 @@ def send_alert(ticker: str, pattern: str, status: str = "FOUND",
     return ok
 
 
+# Digest display order (user preference): most actionable layouts first,
+# then confirmed setups before forming ones, then alphabetical. Unknown
+# patterns sort last so a renamed detector can never crash the digest.
+DIGEST_PATTERN_ORDER = ("Cup & Handle", "Bull Flag", "Double Bottom",
+                        "Ascending Triangle", "Flat Base")
+
+def _digest_sort_key(d: dict) -> tuple:
+    """Sort key for digest rows — pure, unit-testable."""
+    pattern = d.get("pattern") or ""
+    return (
+        (DIGEST_PATTERN_ORDER.index(pattern)
+         if pattern in DIGEST_PATTERN_ORDER else len(DIGEST_PATTERN_ORDER)),
+        0 if (d.get("status") or "FOUND") == "FOUND" else 1,
+        d.get("ticker") or "",
+    )
+
 def send_digest(detections: list[dict]) -> bool:
     """ONE grouped message per scan listing new PENDING setups (Phase 8).
 
     ``detections``: dicts with ticker, pattern, price, risk (the usual risk
     dict) and optional status. Replaces the per-ticker alert spam: detection
-    is silent, this is the only discovery-stage notification the user gets.
+    is silent, this is the only discovery-stage notification the user gets. Rows are grouped by pattern priority (most actionable layouts first), confirmed (FOUND) before forming (DEVELOPING), then alphabetically — see `_digest_sort_key`.
     Graceful degradation like send_alert — never raises.
     """
     if not detections:
@@ -134,7 +150,7 @@ def send_digest(detections: list[dict]) -> bool:
 
     lines = [f"🕵️ <b>{len(detections)} new setup(s) detected</b> — "
              f"reply /arm TICKER to watch or /dismiss TICKER to ignore:"]
-    for d in sorted(detections, key=lambda x: x["ticker"]):
+    for d in sorted(detections, key=_digest_sort_key):
         risk = d.get("risk") or {}
         status = d.get("status") or "FOUND"
         head = (f"\n📈 <b>{_esc(d['ticker'])}</b> — {_esc(d['pattern'])}"
@@ -208,6 +224,20 @@ if __name__ == "__main__":
                   f"Add this line to .env:  TELEGRAM_CHAT_ID={chat_id}  "
                   f"(chat with @{username})")
         raise SystemExit(0)
+
+    # Offline ordering check (no Telegram traffic): pattern priority
+    # first (Cup & Handle before Bull Flag before Flat Base), then
+    # FOUND before DEVELOPING on equal patterns, then ticker.
+    sample_rows = [
+        {"ticker": "ZZ", "pattern": "Flat Base", "status": "FOUND"},
+        {"ticker": "AA", "pattern": "Cup & Handle", "status": "DEVELOPING"},
+        {"ticker": "MM", "pattern": "Bull Flag", "status": "FOUND"},
+        {"ticker": "BB", "pattern": "Cup & Handle", "status": "FOUND"},
+    ]
+    order = [d["ticker"] for d in sorted(sample_rows, key=_digest_sort_key)]
+    assert order == ["BB", "AA", "MM", "ZZ"], \
+        f"digest ordering broken: got {order}"
+    print(f"notifier.py self-test: digest ordering OK -> {order}")
 
     demo_risk = {"entry": 520.10, "stop_loss": 495.20, "risk_pct": 4.79,
                  "take_profit_1": 560.00, "take_profit_2": 590.10,
