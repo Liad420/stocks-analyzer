@@ -28,8 +28,9 @@ $py = "tradingview-mcp\.venv\Scripts\python.exe"
 # EASIEST — the desktop control panel (no console window):
 #   double-click  "Start Stocks Analyzer.vbs"
 # Tabs: Main / Pullback / High Vol screeners + a Custom ticker box.
-# Scan any list with a button; the Telegram bot (/list /arm /dismiss)
-# stays online while the window is open (minimize = keep running).
+# Scan any list with a button; the Telegram bot (/list /arm /dismiss
+# /graph — on-demand charts) stays online while the window is open
+# (minimize = keep running).
 & $py gui.py
 
 # one scan of the full universe + charts + DB log (no alerts):
@@ -61,7 +62,7 @@ Each module also self-tests when run directly: `database.py`, `patterns.py`,
 | `watchlists.py` | Live TradingView screener lists (main / pullback / highvol) |
 | `news_agent.py` | Tavily 2-sentence news summaries |
 | `notifier.py` | Telegram delivery (message + chart photo) |
-| `telegram_bot.py` | Approval commands from your phone (/list /arm /dismiss) |
+| `telegram_bot.py` | Commands from your phone (/list /arm /dismiss /graph) |
 
 Data flows through the local `tradingview-mcp` server (`tradingview-mcp/`) —
 no direct external data APIs. Secrets live in `.env` (gitignored).

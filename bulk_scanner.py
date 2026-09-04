@@ -266,6 +266,31 @@ async def run_scan(universe: list[str] | None = None) -> tuple[list[dict], list[
     irrelevant = [r for r in results if r["status"] not in ("FOUND", "DEVELOPING")]
     return relevant, irrelevant
 
+def fetch_histories_sync(tickers: list[str]) -> dict[str, list[dict]]:
+    """Fetch daily candles for a handful of tickers in ONE MCP session.
+
+    Sync wrapper over the same stdio MCP path ``run_scan`` uses (Task 8.11:
+    the Telegram /graph command). Tickers whose fetch fails come back as
+    empty lists so the caller can report each one individually — a single
+    bad symbol must not sink the whole command.
+    """
+    async def _fetch() -> dict[str, list[dict]]:
+        out: dict[str, list[dict]] = {}
+        async with stdio_client(_server_params()) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                for t in tickers:
+                    try:
+                        out[t] = await fetch_daily_history(session, t)
+                    except Exception as exc:
+                        print(f"  {t}: history fetch failed "
+                              f"({str(exc)[:80]})", flush=True)
+                        out[t] = []
+        return out
+
+    return asyncio.run(_fetch())
+
+
 
 def print_report(relevant: list[dict], irrelevant: list[dict]) -> None:
     """Clean formatted terminal table + categorized lists."""

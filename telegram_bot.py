@@ -9,6 +9,7 @@ new deps). Lets you review detections from your phone:
     /dismiss <TICKER...> PENDING -> DISMISSED (ignore)
     /armed               currently armed setups
     /history             recent TRIGGERED / INVALIDATED / EXPIRED results
+    /graph <TICKER...>   render the pattern chart now, send it as a photo
     /help                this text
 
 Only the whitelisted chat may issue commands.
@@ -32,12 +33,17 @@ import html
 import logging
 import os
 import sys
+import threading
 import time
 
 import requests
 from dotenv import load_dotenv
 
 from database import Database
+import bulk_scanner
+import charting
+import notifier
+from patterns import PatternMatch, evaluate_all
 
 load_dotenv()
 
@@ -56,7 +62,8 @@ HELP = (
     "/arm AAPL [MSFT ...] — arm setups (watch for breakout)\n"
     "/dismiss AAPL [MSFT ...] — ignore pending setups\n"
     "/armed — currently armed setups\n"
-    "/history — recent triggered/invalidated/expired results"
+    "/history — recent triggered/invalidated/expired results\n"
+    "/graph AAPL [MSFT ...] — render the pattern chart now"
 )
 
 
@@ -147,7 +154,70 @@ def handle_command(text: str, db: Database) -> str:
                          + (verb if ok else "no pending setup found"))
         return "\n".join(lines)
 
+    if cmd == "/graph":
+        if not args:
+            return "Usage: /graph TICKER [TICKER ...]\n(e.g. /graph AAPL MSFT)"
+        return ("⏳ Rendering " + ", ".join(args) +
+                " — fetching candles, building chart(s)...")
+
     return f"Unknown command <b>{_esc(cmd)}</b>.\n\n{HELP}"
+
+
+# ----------------------------------------------------------------------------
+# /graph — on-demand chart rendering (Task 8.11, command half)
+# ----------------------------------------------------------------------------
+GRAPH_MAX_TICKERS = 6   # per command: each render = one MCP fetch + kaleido PNG
+
+
+def _plain_match() -> PatternMatch:
+    """Neutral PatternMatch — charting then draws a clean candles+volume chart."""
+    return PatternMatch(name="-", status="NO_PATTERN",
+                        reason="no qualifying pattern — plain chart",
+                        priority=0)
+
+
+def graph_job(token: str, chat_id: str, tickers: list[str]) -> None:
+    """Render charts for tickers and send each as a photo (background thread).
+
+    Fetches candles via the scanner MCP path, picks the best PatternMatch,
+    exports the chart PNG and reuses notifier.send_alert — the photo arrives
+    with the same format_alert risk caption as scan alerts. Never raises:
+    every failure is reported back to the chat instead.
+    """
+    tickers = tickers[:GRAPH_MAX_TICKERS]
+    try:
+        histories = bulk_scanner.fetch_histories_sync(tickers)
+    except Exception as exc:
+        log.warning("/graph MCP fetch failed: %s", exc)
+        _send(token, chat_id, f"⚠️ Chart render failed: {_esc(str(exc)[:200])}")
+        return
+
+    sent, failed = [], []
+    for ticker in tickers:
+        candles = histories.get(ticker) or []
+        if not candles:
+            failed.append(f"{ticker} (no data)")
+            continue
+        try:
+            match, _all = evaluate_all(candles)
+            if match is None:
+                match = _plain_match()
+            png = charting.save_chart_png(ticker, candles, match)
+            ok = notifier.send_alert(
+                ticker, match.name, match.status,
+                price=candles[-1]["close"], risk=match.risk, png_path=png)
+        except Exception as exc:
+            log.warning("/graph render failed for %s: %s", ticker, exc)
+            ok = False
+        (sent if ok else failed).append(ticker)
+
+    lines = []
+    if sent:
+        lines.append(f"✅ Chart(s) sent: {', '.join(sent)}")
+    if failed:
+        lines.append(f"⚠️ Could not render: {', '.join(failed)}")
+    if lines:
+        _send(token, chat_id, "\n".join(lines))
 
 
 # ----------------------------------------------------------------------------
@@ -193,6 +263,20 @@ def run_listener() -> None:
                 if str(msg["chat"]["id"]) != str(chat_id):
                     log.warning("ignored message from unauthorized chat %s",
                                 msg["chat"]["id"])
+                    continue
+                parts = msg["text"].strip().split()
+                if parts and parts[0].lower() == "/graph":
+                    # Task 8.11: placeholder goes out immediately; the render
+                    # runs in a background thread so the listener keeps
+                    # answering other commands meanwhile.
+                    with Database() as db:
+                        reply = handle_command(msg["text"], db)
+                    _send(token, chat_id, reply)
+                    args = [a.upper().strip(",") for a in parts[1:]]
+                    if args:
+                        threading.Thread(
+                            target=graph_job, args=(token, chat_id, args),
+                            daemon=True, name="graph-job").start()
                     continue
                 with Database() as db:
                     reply = handle_command(msg["text"], db)
@@ -251,6 +335,9 @@ if __name__ == "__main__":
         assert db.list_pending() == []
         assert "No closed" in handle_command("/history", db)
         assert "⚠️ NOPE" in handle_command("/arm NOPE", db)
+        # Task 8.11: /graph parses offline — usage + placeholder only.
+        assert "Usage" in handle_command("/graph", db)
+        assert "⏳" in handle_command("/graph NVDA AAPL", db)
         assert "Unknown command" in handle_command("/frobnicate", db)
     os.remove(test_path)
     print("telegram_bot.py self-test: command handling ALL CHECKS PASSED")
