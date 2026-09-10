@@ -926,7 +926,7 @@ def detect_bull_flag(candles: list[dict], debug: bool = False) -> PatternMatch:
             found_gates = (retrace_found_ok and width_found_ok and dry_ok
                            and vol_ratio <= VOL_FLAG_MAX_RATIO and in_top_half)
             dev_gates = (vol_ratio <= VOL_FLAG_DEV_RATIO
-                         and (in_top_half or dry_ok))
+                         and in_top_half and dry_ok)
             if found_gates:
                 m = PatternMatch("Bull Flag", "FOUND",
                                  "Bull flag — tight consolidation on drying "
