@@ -828,6 +828,13 @@ def detect_bull_flag(candles: list[dict], debug: bool = False) -> PatternMatch:
     best: tuple | None = None
     best_checks: list = []
     tag = "BullFlag"
+    deepest: list = []   # trail of the candidate that passed the most gates
+
+    def _note(chk: list) -> None:
+        nonlocal deepest
+        if sum(line.endswith("[PASS]") for line in chk) > \
+                sum(line.endswith("[PASS]") for line in deepest):
+            deepest = list(chk)
     for j in range(n - 1, search_from - 1, -1):          # pole top
         for span in range(POLE_MIN_SPAN, POLE_MAX_SPAN + 1):
             i = j - span
@@ -857,10 +864,20 @@ def detect_bull_flag(candles: list[dict], debug: bool = False) -> PatternMatch:
                        f"DEV<={FLAG_RETRACE_DEV:.0%}",
                        retrace_dev_ok, False, checks)
             if not retrace_dev_ok:
+                _note(checks)
                 continue
             pole_seg = volumes[i:j + 1]
-            pole_vs_20 = _avg_vs_sma(pole_seg, vol_sma20[i:j + 1])
-            pole_vs_50 = _avg_vs_sma(pole_seg, vol_sma50[i:j + 1])
+            # Baseline = SMA *before* the pole (index i-1), per spec:
+            # "pole volume above the 20/50-day average". Comparing against
+            # the SMA *during* the pole dilutes the ratio (the average rises
+            # with the pole itself), rejecting genuinely expanding poles.
+            pole_avg = (sum(pole_seg) / len(pole_seg)) if pole_seg else 0.0
+            b20 = vol_sma20[i - 1] if i >= 1 else None
+            b50 = vol_sma50[i - 1] if i >= 1 else None
+            pole_vs_20 = ((pole_avg / b20)
+                          if b20 is not None and b20 > 0 else -1.0)
+            pole_vs_50 = ((pole_avg / b50)
+                          if b50 is not None and b50 > 0 else -1.0)
             pole_vol_ok = ((0 <= pole_vs_20
                             and pole_vs_20 >= POLE_VOL_MIN_RATIO)
                            or (0 <= pole_vs_50
@@ -874,8 +891,10 @@ def detect_bull_flag(candles: list[dict], debug: bool = False) -> PatternMatch:
                        pole_vs_50 >= POLE_VOL_MIN_RATIO
                        if pole_vs_50 >= 0 else False, False, checks)
             if pole_vs_20 < 0 and pole_vs_50 < 0:
+                _note(checks)
                 continue
             if not pole_vol_ok:
+                _note(checks)
                 continue
             ch = _channel_stats(flag)
             width_dev_ok = ch["rel_width"] <= FLAG_MAX_WIDTH_DEV
@@ -884,12 +903,14 @@ def detect_bull_flag(candles: list[dict], debug: bool = False) -> PatternMatch:
                        f"DEV<={FLAG_MAX_WIDTH_DEV:.0%}",
                        width_dev_ok, False, checks)
             if not width_dev_ok:
+                _note(checks)
                 continue
             slope_ok = FLAG_SLOPE_MIN <= ch["slope_pct"] <= FLAG_SLOPE_MAX
             _debug_log(tag, "flag_slope_per_bar", f"{ch['slope_pct']:+.4f}",
                        f"{FLAG_SLOPE_MIN:+.3f}..{FLAG_SLOPE_MAX:+.3f}",
                        slope_ok, False, checks)
             if not slope_ok:
+                _note(checks)
                 continue
             half = max(1, len(flag) // 2)
             f_vol = volumes[j + 1:j + 1 + half]
@@ -914,6 +935,7 @@ def detect_bull_flag(candles: list[dict], debug: bool = False) -> PatternMatch:
                                     vol_ratio <= VOL_FLAG_DEV_RATIO,
                                     False, checks)
             if not vol_dry_ok:
+                _note(checks)
                 continue
 
             anchors = {"pole start": (i, closes[i]),
@@ -968,6 +990,7 @@ def detect_bull_flag(candles: list[dict], debug: bool = False) -> PatternMatch:
                                               closes[j] - flag_low,
                                               closes[last_idx]))
             else:
+                _note(checks)
                 continue
             score = (STATUS_RANK[m.status], j)           # prefer latest pole
             if best is None or score > best[0]:
@@ -978,6 +1001,11 @@ def detect_bull_flag(candles: list[dict], debug: bool = False) -> PatternMatch:
               flush=True)
         for line in best_checks:
             print(line, flush=True)
+    if debug and best is None and deepest:
+        print("[Bull Flag] no match — deepest candidate trail:", flush=True)
+        for line in deepest:
+            print(line, flush=True)
+    base.metrics = {"debug_checks": deepest}
     return best[1] if best else base
 
 def detect_flat_base(candles: list[dict]) -> PatternMatch:
