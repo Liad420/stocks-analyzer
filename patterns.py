@@ -51,13 +51,13 @@ HANDLE_MAX_DROP        = 0.15
 HANDLE_MIN_LEN         = 5         # Task 9.2: typical 5-25 bar handle
 HANDLE_MAX_LEN         = 25
 HANDLE_MAX_CUP_FRACTION = 0.50     # handle drop never > 50% of cup depth
-HANDLE_SHOULDER        = 0.20
+HANDLE_SHOULDER        = 0.20      # legacy (upper-half midpoint check used)
 HANDLE_RECENCY         = 10
 HANDLE_VOL_SMA_PERIOD  = 50        # handle avg volume vs 50-day SMA
 HANDLE_VOL_MAX_RATIO   = 1.00      # dry-up: handle avg < SMA50
 HANDLE_VOL_DEV_RATIO   = 1.15      # near-miss tolerance
-VOL_HANDLE_MAX_RATIO   = 1.00
-VOL_DEVELOPING_RATIO   = 1.15
+VOL_HANDLE_MAX_RATIO   = 1.00      # legacy (SMA50 check used)
+VOL_DEVELOPING_RATIO   = 1.15      # legacy (SMA50 check used)
 
 # Double Bottom
 DB_WINDOW              = 140
@@ -77,17 +77,28 @@ AT_LOW_RISE_MIN        = 0.05   # rising lows must gain >= 5% across the window
 AT_NEAR_RESISTANCE     = 0.95   # FOUND when close is within 5% of resistance
 AT_MID_RANGE           = 0.90   # DEVELOPING threshold
 
-# Bull Flag
-POLE_MIN_GAIN          = 0.18
+# Bull Flag (high-momentum pole + orderly consolidation, Task 9.3)
+POLE_MIN_GAIN          = 0.15      # Task 9.3: +15% minimum impulse
 POLE_MIN_SPAN          = 5
 POLE_MAX_SPAN          = 15
 POLE_RECENCY           = 45     # pole top no older than this many bars
-FLAG_MIN_LEN           = 4
-FLAG_MAX_LEN           = 25
-FLAG_MAX_RETRACE       = 0.60   # flag retrace <= 60% of the pole
-FLAG_MIN_RETRACE       = 0.12
-VOL_FLAG_MAX_RATIO     = 0.95   # flag volume must dry vs pole volume
-VOL_FLAG_DEV_RATIO     = 1.10   # near-miss tolerance
+POLE_VOL_SMA_FAST      = 20        # pole expansion vs 20-day average
+POLE_VOL_SMA_SLOW      = 50        # ... and vs 50-day average
+POLE_VOL_MIN_RATIO     = 1.50      # pole avg >= 1.5x SMA (either window)
+FLAG_MIN_LEN           = 5         # Task 9.3: short 5-20 bar consolidation
+FLAG_MAX_LEN           = 20
+FLAG_RETRACE_FOUND     = 0.382     # strict: <=38.2% of pole for FOUND
+FLAG_RETRACE_DEV       = 0.50      # maximum: <=50% caps at DEVELOPING
+FLAG_MIN_RETRACE       = 0.00      # floor kept for reference (no minimum)
+FLAG_MAX_RETRACE       = 0.50      # hard ceiling = DEVELOPING cap (legacy 0.60)
+FLAG_MAX_WIDTH         = 0.10      # tight channel: (max-min)/mean <=10%
+FLAG_MAX_WIDTH_DEV     = 0.15      # DEVELOPING allowance
+FLAG_SLOPE_MAX         = 0.003     # parallel or slightly down (per-bar/mean)
+FLAG_SLOPE_MIN         = -0.03     # ... but not a waterfall
+FLAG_MIN_R2            = 0.10      # reference floor (not a gate: tight flags score low)
+VOL_FLAG_MAX_RATIO     = 0.95      # flag avg <=0.95x pole avg for FOUND
+VOL_FLAG_DEV_RATIO     = 1.10      # ... <=1.10x caps at DEVELOPING
+FLAG_DRY_MAX_RATIO     = 1.05      # progressive dry-up: 2nd half <= 1.05x 1st half
 
 # Flat Base
 FB_MIN_LEN             = 35
@@ -783,15 +794,27 @@ def detect_ascending_triangle(candles: list[dict]) -> PatternMatch:
 # ----------------------------------------------------------------------------
 # 4. Bull Flag
 # ----------------------------------------------------------------------------
-def detect_bull_flag(candles: list[dict]) -> PatternMatch:
+def detect_bull_flag(candles: list[dict], debug: bool = False) -> PatternMatch:
+    """Bullish Flag: vertical pole + orderly consolidation (Task 9.3).
+
+    FOUND needs a +15% pole in 5-15 bars on >=1.5x SMA20/50 volume, a
+    5-20 bar flag retracing <=38.2% of the pole in a tight (<=10%
+    wide) parallel-or-slightly-down channel, progressive volume dry-up,
+    and a close in the top half of the flag. Retrace/width/volume
+    near-misses (<=50% / <=15% / <=1.10x) cap at DEVELOPING; deeper
+    retraces, wide/steep channels, or missing pole expansion reject.
+    """
     closes = [float(c["close"]) for c in candles]
     volumes = [float(c.get("volume") or 0.0) for c in candles]
     n = len(closes)
     last_idx = n - 1
     base = PatternMatch("Bull Flag", "NO_PATTERN", "No bull-flag structure", 3)
     search_from = max(POLE_MAX_SPAN, n - POLE_RECENCY)
-
+    vol_sma20 = _sma_safe(volumes, POLE_VOL_SMA_FAST)
+    vol_sma50 = _sma_safe(volumes, POLE_VOL_SMA_SLOW)
     best: tuple | None = None
+    best_checks: list = []
+    tag = "BullFlag"
     for j in range(n - 1, search_from - 1, -1):          # pole top
         for span in range(POLE_MIN_SPAN, POLE_MAX_SPAN + 1):
             i = j - span
@@ -803,41 +826,130 @@ def detect_bull_flag(candles: list[dict]) -> PatternMatch:
             flag_len = last_idx - j
             if not (FLAG_MIN_LEN <= flag_len <= FLAG_MAX_LEN):
                 continue
+            checks: list = []
+            _debug_log(tag, f"pole_gain i={i} j={j}", f"+{gain:.1%}",
+                       f">=+{POLE_MIN_GAIN:.0%}", True, False, checks)
+            _debug_log(tag, f"flag_len j={j}", flag_len,
+                       f"{FLAG_MIN_LEN}-{FLAG_MAX_LEN}", True, False, checks)
             flag = closes[j + 1:]
             flag_low = min(flag)
             f_low_idx = j + 1 + flag.index(flag_low)
             pole_range = closes[j] - closes[i]
             retrace = ((closes[j] - flag_low) / pole_range
                        if pole_range > 0 else 1.0)
-            if not (FLAG_MIN_RETRACE <= retrace <= FLAG_MAX_RETRACE):
+            retrace_found_ok = retrace <= FLAG_RETRACE_FOUND
+            retrace_dev_ok = retrace <= FLAG_RETRACE_DEV
+            _debug_log(tag, "retrace_vs_pole", f"{retrace:.1%}",
+                       f"FOUND<={FLAG_RETRACE_FOUND:.1%} "
+                       f"DEV<={FLAG_RETRACE_DEV:.0%}",
+                       retrace_dev_ok, False, checks)
+            if not retrace_dev_ok:
                 continue
+            pole_seg = volumes[i:j + 1]
+            pole_vs_20 = _avg_vs_sma(pole_seg, vol_sma20[i:j + 1])
+            pole_vs_50 = _avg_vs_sma(pole_seg, vol_sma50[i:j + 1])
+            pole_vol_ok = ((0 <= pole_vs_20
+                            and pole_vs_20 >= POLE_VOL_MIN_RATIO)
+                           or (0 <= pole_vs_50
+                               and pole_vs_50 >= POLE_VOL_MIN_RATIO))
+            _debug_log(tag, "pole_vol_vs_sma20", f"{pole_vs_20:.2f}x",
+                       f">={POLE_VOL_MIN_RATIO:.1f}x",
+                       pole_vs_20 >= POLE_VOL_MIN_RATIO
+                       if pole_vs_20 >= 0 else False, False, checks)
+            _debug_log(tag, "pole_vol_vs_sma50", f"{pole_vs_50:.2f}x",
+                       f">={POLE_VOL_MIN_RATIO:.1f}x",
+                       pole_vs_50 >= POLE_VOL_MIN_RATIO
+                       if pole_vs_50 >= 0 else False, False, checks)
+            if pole_vs_20 < 0 and pole_vs_50 < 0:
+                continue
+            if not pole_vol_ok:
+                continue
+            ch = _channel_stats(flag)
+            width_dev_ok = ch["rel_width"] <= FLAG_MAX_WIDTH_DEV
+            _debug_log(tag, "flag_channel_width", f"{ch['rel_width']:.1%}",
+                       f"FOUND<={FLAG_MAX_WIDTH:.0%} "
+                       f"DEV<={FLAG_MAX_WIDTH_DEV:.0%}",
+                       width_dev_ok, False, checks)
+            if not width_dev_ok:
+                continue
+            slope_ok = FLAG_SLOPE_MIN <= ch["slope_pct"] <= FLAG_SLOPE_MAX
+            _debug_log(tag, "flag_slope_per_bar", f"{ch['slope_pct']:+.4f}",
+                       f"{FLAG_SLOPE_MIN:+.3f}..{FLAG_SLOPE_MAX:+.3f}",
+                       slope_ok, False, checks)
+            if not slope_ok:
+                continue
+            half = max(1, len(flag) // 2)
+            f_vol = volumes[j + 1:j + 1 + half]
+            s_vol = volumes[j + 1 + half:]
+            f_avg = (sum(f_vol) / len(f_vol)) if f_vol else 0.0
+            s_avg = (sum(s_vol) / len(s_vol)) if s_vol else 0.0
+            dry_ratio = (s_avg / f_avg) if f_avg > 0 else 1.0
+            dry_ok = _debug_log(tag, "flag_progressive_dry",
+                                f"{dry_ratio:.2f}x",
+                                f"<={FLAG_DRY_MAX_RATIO:.2f}x",
+                                dry_ratio <= FLAG_DRY_MAX_RATIO,
+                                False, checks)
             pole_vol = volumes[i:j + 1]
             flag_vol = volumes[j + 1:]
             pole_avg = sum(pole_vol) / len(pole_vol) if pole_vol else 0.0
             flag_avg = sum(flag_vol) / len(flag_vol) if flag_vol else 0.0
             vol_ratio = (flag_avg / pole_avg) if pole_avg > 0 else 1.0
+            vol_dry_ok = _debug_log(tag, "flag_vol_vs_pole",
+                                    f"{vol_ratio:.2f}x",
+                                    f"<={VOL_FLAG_MAX_RATIO:.2f}x "
+                                    f"(dev<={VOL_FLAG_DEV_RATIO:.2f}x)",
+                                    vol_ratio <= VOL_FLAG_DEV_RATIO,
+                                    False, checks)
+            if not vol_dry_ok:
+                continue
 
             anchors = {"pole start": (i, closes[i]),
                        "pole top": (j, closes[j]),
                        "flag low": (f_low_idx, flag_low)}
             levels = [("pole support", i, last_idx, closes[i])]
+            chan_w = ch["rel_width"] * 100
             metrics = {"pole_gain_pct": gain * 100,
                        "retrace_pct": retrace * 100,
+                       "pole_vol_vs_sma20": round(pole_vs_20, 3),
+                       "pole_vol_vs_sma50": round(pole_vs_50, 3),
+                       "channel_width_pct": round(chan_w, 2),
+                       "channel_slope_pct": round(ch["slope_pct"] * 100, 3),
+                       "channel_r2": round(ch["r_squared"], 3),
+                       "dry_ratio_2nd_vs_1st": round(dry_ratio, 3),
                        "vol_ratio": vol_ratio}
 
             in_top_half = closes[last_idx] >= (closes[j] + flag_low) / 2.0
-            if vol_ratio <= VOL_FLAG_MAX_RATIO and in_top_half:
+            _debug_log(tag, "close_in_top_half", f"{closes[last_idx]:.2f}",
+                       f">= {(closes[j] + flag_low) / 2.0:.2f}",
+                       in_top_half, False, checks)
+            width_found_ok = ch["rel_width"] <= FLAG_MAX_WIDTH
+            found_gates = (retrace_found_ok and width_found_ok and dry_ok
+                           and vol_ratio <= VOL_FLAG_MAX_RATIO and in_top_half)
+            dev_gates = (vol_ratio <= VOL_FLAG_DEV_RATIO
+                         and (in_top_half or dry_ok))
+            if found_gates:
                 m = PatternMatch("Bull Flag", "FOUND",
                                  "Bull flag — tight consolidation on drying "
                                  "volume after strong pole", 3,
                                  anchors, levels, metrics,
                                  compute_risk(closes[j], flag_low,
                                               closes[j] - flag_low))
-            elif vol_ratio <= VOL_FLAG_DEV_RATIO:
+            elif dev_gates:
+                why = []
+                if not retrace_found_ok:
+                    why.append(f"retrace {retrace:.0%}")
+                if not width_found_ok:
+                    why.append(f"width {chan_w:.1f}%")
+                if not in_top_half:
+                    why.append("below mid-flag")
+                if not dry_ok:
+                    why.append(f"dry {dry_ratio:.2f}x")
+                if vol_ratio > VOL_FLAG_MAX_RATIO:
+                    why.append(f"vol {vol_ratio:.2f}x")
                 m = PatternMatch("Bull Flag", "DEVELOPING",
-                                 "Bull flag developing — consolidating after "
-                                 f"pole, volume not fully dry ({vol_ratio:.2f}x)",
-                                 3, anchors, levels, metrics,
+                                 "Bull flag developing — "
+                                 + ", ".join(why), 3,
+                                 anchors, levels, metrics,
                                  compute_risk(closes[j], flag_low,
                                               closes[j] - flag_low))
             else:
@@ -845,6 +957,12 @@ def detect_bull_flag(candles: list[dict]) -> PatternMatch:
             score = (STATUS_RANK[m.status], j)           # prefer latest pole
             if best is None or score > best[0]:
                 best = (score, m)
+                best_checks = list(checks)
+    if debug and best is not None:
+        print(f"[Bull Flag] best: {best[1].status} — {best[1].reason}",
+              flush=True)
+        for line in best_checks:
+            print(line, flush=True)
     return best[1] if best else base
 
 def detect_flat_base(candles: list[dict]) -> PatternMatch:
