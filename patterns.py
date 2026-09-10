@@ -21,9 +21,13 @@ Each detector returns a PatternMatch carrying:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
+from math import fsum, isfinite
 
 import numpy as np
 from scipy.signal import find_peaks
+
+logger = logging.getLogger(__name__)
 
 # ----------------------------------------------------------------------------
 # Shared parameters
@@ -144,6 +148,26 @@ def _local_extrema(values: list[float], order: int = EXTREMA_ORDER):
     return peaks.tolist(), valleys.tolist()
 
 
+def _debug_log(detector, metric, value, threshold, passed,
+               debug=False, checks=None):
+    """One diagnostic line: metric | value vs threshold | [PASS]/[FAIL].
+
+    Always logs at DEBUG via logging; also prints when debug=True for
+    single-ticker readability. Appends to checks when given (detectors
+    expose the trail via metrics debug_checks in Task 9.4). Returns
+    passed so call sites read as ok &= _debug_log(...).
+    """
+    status = "PASS" if passed else "FAIL"
+    line = "[%s] %s: %s vs %s [%s]" % (detector, metric, value,
+                                       threshold, status)
+    logger.debug(line)
+    if debug:
+        print(line, flush=True)
+    if checks is not None:
+        checks.append(line)
+    return passed
+
+
 def _sma(values: list[float], period: int) -> list:
     out: list = [None] * len(values)
     run = 0.0
@@ -154,6 +178,126 @@ def _sma(values: list[float], period: int) -> list:
         if i >= period - 1:
             out[i] = run / period
     return out
+
+
+def _sma_safe(values, period):
+    """Gap-aware SMA with leading Nones until the window fills.
+
+    None/non-finite inputs propagate: any window containing one yields
+    None at that position (never a synthetic average over gaps).
+    Raises ValueError for a non-positive period. Separate from _sma
+    (chart overlay inputs are always dense; detectors need strict).
+    """
+    if not isinstance(period, int) or isinstance(period, bool):
+        raise ValueError("period must be a positive integer")
+    if period < 1:
+        raise ValueError("period must be a positive integer")
+    from collections import deque
+    from numbers import Real
+    out = [None] * len(values)
+    window = deque()
+    run = 0.0
+    for i, v in enumerate(values):
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            fv = float("nan")
+        if v is None or not isinstance(v, Real) or not isfinite(fv):
+            window.clear()
+            run = 0.0
+            out[i] = None
+            continue
+        window.append(fv)
+        run += fv
+        if len(window) > period:
+            run -= window.popleft()
+        if len(window) == period:
+            out[i] = run / period
+    return out
+
+
+def _avg_vs_sma(values, sma_values):
+    """Mean(values)/mean(SMA) over shared bars; -1.0 when unavailable.
+
+    Only bars where BOTH value and SMA are present participate. Zero
+    overlapping bars, or a non-positive SMA mean, returns -1.0 (never
+    a synthetic ratio).
+    """
+    pairs = []
+    for v, s in zip(values, sma_values):
+        if v is None or s is None:
+            continue
+        try:
+            fv, fs = float(v), float(s)
+        except (TypeError, ValueError):
+            continue
+        if not isfinite(fv) or not isfinite(fs):
+            continue
+        pairs.append((fv, fs))
+    if not pairs:
+        return -1.0
+    scale = max(max(abs(v), abs(s)) for v, s in pairs)
+    if scale == 0:
+        return -1.0
+    v_mean = fsum(v / scale for v, _ in pairs) / len(pairs)
+    s_mean = fsum(s / scale for _, s in pairs) / len(pairs)
+    if s_mean <= 0:
+        return -1.0
+    return v_mean / s_mean
+
+
+def _u_shape_ratio(closes, start, end, lip, bottom):
+    """U-vs-V score: lower-third fraction x bottom flatness, in [0, 1].
+
+    Classical U-cups score >= ~0.25 (U-sine ~0.45, flat ~0.39);
+    sharp V-bottoms score low (V-triangle ~0.23). Returns 0.0 for
+    degenerate (lip <= bottom) geometry. Raises ValueError on bad idx.
+    """
+    n = len(closes)
+    if not (0 <= start <= end < n):
+        raise ValueError("cup window indices out of range")
+    window = list(closes[start:end + 1])
+    depth = lip - bottom
+    if not window or depth <= 0:
+        return 0.0
+    floor = bottom + depth / 3.0
+    lower_frac = sum(1 for c in window if c <= floor) / len(window)
+    mid = window[len(window) // 3:2 * len(window) // 3] or window
+    flatness = 1.0 - (max(mid) - min(mid)) / depth
+    return max(0.0, min(1.0, lower_frac * max(0.0, flatness)))
+
+
+def _channel_stats(values):
+    """Regression-channel shape: slope_pct / rel_width / r_squared.
+
+    Slope = least-squares drift per bar / window mean; rel_width =
+    (max-min)/mean (tight flag < ~8-10%); r_squared = orderliness
+    (parallel channel -> high R2; erratic range -> low R2). Fewer
+    than 2 bars, non-finite, or zero mean -> all zeros.
+    """
+    y = np.asarray(list(values), dtype=float)
+    if y.ndim != 1 or not np.isfinite(y).all() or y.size < 2:
+        return {"slope_pct": 0.0, "rel_width": 0.0, "r_squared": 0.0}
+    mean = float(y.mean())
+    if mean == 0:
+        return {"slope_pct": 0.0, "rel_width": 0.0, "r_squared": 0.0}
+    x = np.arange(y.size, dtype=float)
+    xm, ym = x.mean(), mean
+    denom = float(((x - xm) ** 2).sum())
+    if denom:
+        slope = float(((x - xm) * (y - ym)).sum() / denom)
+    else:
+        slope = 0.0
+    y_hat = ym + slope * (x - xm)
+    ss_tot = float(((y - ym) ** 2).sum())
+    ss_res = float(((y - y_hat) ** 2).sum())
+    if ss_tot > 0:
+        r2 = 1.0 - ss_res / ss_tot
+    else:
+        r2 = 0.0
+    return {"slope_pct": slope / mean,
+            "rel_width": float((y.max() - y.min()) / mean),
+            "r_squared": max(0.0, min(1.0, r2))}
 
 
 # ----------------------------------------------------------------------------
