@@ -341,7 +341,8 @@ MIN_RR = 1.5                  # setups below this reward:risk get flagged
 
 
 def compute_risk(entry: float, support: float,
-                 base_depth: float | None = None) -> dict:
+                 base_depth: float | None = None,
+                 last_close: float | None = None) -> dict:
     """Build the risk block attached to every actionable PatternMatch.
 
     Parameters
@@ -351,6 +352,9 @@ def compute_risk(entry: float, support: float,
     base_depth  pattern height in dollars (entry - pattern low); when given,
                 the measured-move target is entry + base_depth, otherwise it
                 falls back to the 2:1 R-multiple.
+    last_close  most recent close, used ONLY for the read-only
+                ``dist_to_pivot_pct`` readout (how far price sits from the
+                pivot). Never affects detection or ranking.
     """
     if entry <= 0 or support <= 0 or support >= entry:
         return {}
@@ -367,6 +371,7 @@ def compute_risk(entry: float, support: float,
     tp2 = round(max(measured, rr_target), 4)
 
     rr = (tp1 - entry) / risk_per_share
+    ref_close = last_close if last_close is not None else entry
     return {
         "entry": round(entry, 4),
         "stop_loss": stop,
@@ -375,6 +380,12 @@ def compute_risk(entry: float, support: float,
         "risk_pct": round(risk_per_share / entry * 100, 2),
         "reward_risk": round(rr, 2),
         "rr_ok": rr >= MIN_RR,
+        # Read-only distance readout: how far the last close sits from the
+        # pivot (positive = below pivot / still forming; negative = already
+        # above it). No detection or ranking logic may depend on this.
+        "dist_to_pivot_pct": round((entry - ref_close) / entry * 100, 2),
+        "pivot": round(entry, 4),
+        "last_close": round(ref_close, 4),
     }
 
 
@@ -603,7 +614,8 @@ def detect_cup_and_handle(candles: list[dict], debug: bool = False) -> PatternMa
                                     "Cup & Handle found — handle forming perfectly",
                                     5, anchors, levels, metrics,
                                     compute_risk(right_lip, handle_low,
-                                                 cup_height))
+                                                 cup_height,
+                                                 closes[last_idx]))
                                 score = 4
                             elif vol_dev_ok or deep_volatile:
                                 why = []
@@ -618,7 +630,8 @@ def detect_cup_and_handle(candles: list[dict], debug: bool = False) -> PatternMa
                                     "Handle developing — " + ", ".join(why),
                                     5, anchors, levels, metrics,
                                     compute_risk(right_lip, handle_low,
-                                                 cup_height))
+                                                 cup_height,
+                                                 closes[last_idx]))
                                 score = 3
                             else:
                                 m = PatternMatch(
@@ -933,7 +946,8 @@ def detect_bull_flag(candles: list[dict], debug: bool = False) -> PatternMatch:
                                  "volume after strong pole", 3,
                                  anchors, levels, metrics,
                                  compute_risk(closes[j], flag_low,
-                                              closes[j] - flag_low))
+                                              closes[j] - flag_low,
+                                              closes[last_idx]))
             elif dev_gates:
                 why = []
                 if not retrace_found_ok:
@@ -951,7 +965,8 @@ def detect_bull_flag(candles: list[dict], debug: bool = False) -> PatternMatch:
                                  + ", ".join(why), 3,
                                  anchors, levels, metrics,
                                  compute_risk(closes[j], flag_low,
-                                              closes[j] - flag_low))
+                                              closes[j] - flag_low,
+                                              closes[last_idx]))
             else:
                 continue
             score = (STATUS_RANK[m.status], j)           # prefer latest pole
@@ -1109,7 +1124,12 @@ def _run_debug_block(title, candles):
     print(f"\n===== {title} ({len(candles)} bars) =====", flush=True)
     best, results = evaluate_all(candles, debug=True)
     for r in results:
-        print(f"  {r.name:<20} {r.status:<10} {r.reason}", flush=True)
+        line = f"  {r.name:<20} {r.status:<10} {r.reason}"
+        dist = (r.risk or {}).get("dist_to_pivot_pct")
+        if dist is not None:
+            line += (f" | {abs(dist):.1f}% "
+                     f"{'below pivot' if dist > 0 else 'above pivot'}")
+        print(line, flush=True)
     if best is not None:
         print(f"  --> BEST: {best.name} {best.status} — {best.reason}",
               flush=True)
