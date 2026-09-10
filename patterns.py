@@ -34,11 +34,13 @@ logger = logging.getLogger(__name__)
 # ----------------------------------------------------------------------------
 EXTREMA_ORDER          = 5      # +/- bars to label local peaks / valleys
 
-# Cup & Handle (O'Neil)
+# Cup & Handle (O'Neil / CANSLIM institutional)
 PRIOR_TREND_LOOKBACK   = 60
-PRIOR_TREND_MIN_GAIN   = 0.15
+PRIOR_TREND_MIN_GAIN   = 0.20      # Task 9.2: +20% minimum run-up into the rim
 CUP_MIN_DEPTH          = 0.12
-CUP_MAX_DEPTH          = 0.33
+CUP_MAX_DEPTH          = 0.35      # FOUND ceiling; volatile extension below
+CUP_MAX_DEPTH_VOLATILE = 0.45      # DEVELOPING allowance for volatile markets
+CUP_U_SHAPE_MIN        = 0.25      # rounded-U floor (_u_shape_ratio)
 LIP_SYMMETRY_TOL       = 0.05
 CUP_MIN_SPAN           = 30
 CUP_MAX_SPAN           = 200
@@ -46,8 +48,14 @@ RECOVERY_MIN_SPAN      = 10
 HANDLE_WINDOW          = 60
 HANDLE_MIN_DROP        = 0.02
 HANDLE_MAX_DROP        = 0.15
+HANDLE_MIN_LEN         = 5         # Task 9.2: typical 5-25 bar handle
+HANDLE_MAX_LEN         = 25
+HANDLE_MAX_CUP_FRACTION = 0.50     # handle drop never > 50% of cup depth
 HANDLE_SHOULDER        = 0.20
 HANDLE_RECENCY         = 10
+HANDLE_VOL_SMA_PERIOD  = 50        # handle avg volume vs 50-day SMA
+HANDLE_VOL_MAX_RATIO   = 1.00      # dry-up: handle avg < SMA50
+HANDLE_VOL_DEV_RATIO   = 1.15      # near-miss tolerance
 VOL_HANDLE_MAX_RATIO   = 1.00
 VOL_DEVELOPING_RATIO   = 1.15
 
@@ -362,7 +370,15 @@ def compute_risk(entry: float, support: float,
 # ----------------------------------------------------------------------------
 # 1. Cup & Handle (O'Neil) â€” ported from the original bulk_scanner
 # ----------------------------------------------------------------------------
-def detect_cup_and_handle(candles: list[dict]) -> PatternMatch:
+def detect_cup_and_handle(candles: list[dict], debug: bool = False) -> PatternMatch:
+    """Classical Cup & Handle (CANSLIM institutional, Task 9.2).
+
+    FOUND needs prior run-up +20%, depth 12-35%, rounded-U >=0.25,
+    symmetric lips, 5-25 bar handle in the upper half dropping 2-15%
+    but never >50% of cup depth, drying base volume and handle volume
+    under the 50-day SMA. Deep cups (35-45%) or soft volume cap at
+    DEVELOPING; V-bottoms and deep handles reject.
+    """
     closes = [float(c["close"]) for c in candles]
     volumes = [float(c.get("volume") or 0.0) for c in candles]
     n = len(closes)
@@ -374,7 +390,9 @@ def detect_cup_and_handle(candles: list[dict]) -> PatternMatch:
         return base
 
     peaks, valleys = _local_extrema(closes)
+    vol_sma50 = _sma_safe(volumes, HANDLE_VOL_SMA_PERIOD)
     best: tuple | None = None
+    best_checks: list = []
 
     for bi in valleys:                       # candidate cup bottom
         bottom = closes[bi]
@@ -384,18 +402,28 @@ def detect_cup_and_handle(candles: list[dict]) -> PatternMatch:
             left_lip = closes[li]
             if left_lip <= 0:
                 continue
+            checks: list = []
+            tag = f"C&H li={li} bi={bi}"
 
             prior_start = max(0, li - PRIOR_TREND_LOOKBACK)
             prior_low = min(closes[prior_start:li]) if li > prior_start else 0.0
             prior_gain = (left_lip / prior_low - 1.0) if prior_low > 0 else 0.0
-            prior_ok = prior_gain >= PRIOR_TREND_MIN_GAIN
+            prior_ok = _debug_log(tag, "prior_gain",
+                                  f"+{prior_gain:.1%}",
+                                  f">=+{PRIOR_TREND_MIN_GAIN:.0%}",
+                                  prior_gain >= PRIOR_TREND_MIN_GAIN,
+                                  False, checks)
 
             cup_depth = (left_lip - bottom) / left_lip
-            depth_ok = CUP_MIN_DEPTH <= cup_depth <= CUP_MAX_DEPTH
-            if not depth_ok:
-                reason = (f"Cup too deep ({cup_depth:.0%})"
-                          if cup_depth > CUP_MAX_DEPTH
-                          else f"Cup too shallow ({cup_depth:.0%})")
+            depth_dev_ok = CUP_MIN_DEPTH <= cup_depth <= CUP_MAX_DEPTH_VOLATILE
+            _debug_log(tag, "cup_depth", f"{cup_depth:.1%}",
+                       f"{CUP_MIN_DEPTH:.0%}-{CUP_MAX_DEPTH:.0%} "
+                       f"(dev<={CUP_MAX_DEPTH_VOLATILE:.0%})",
+                       depth_dev_ok, False, checks)
+            if cup_depth > CUP_MAX_DEPTH_VOLATILE:
+                reason = f"Cup too deep ({cup_depth:.0%})"
+            elif cup_depth < CUP_MIN_DEPTH:
+                reason = f"Cup too shallow ({cup_depth:.0%})"
             elif not prior_ok:
                 reason = (f"No prior uptrend (+{prior_gain:.0%} only, "
                           f"needs +{PRIOR_TREND_MIN_GAIN:.0%})")
@@ -404,21 +432,45 @@ def detect_cup_and_handle(candles: list[dict]) -> PatternMatch:
 
             anchors: dict = {"left lip": (li, left_lip), "bottom": (bi, bottom)}
             if not reason:
-                span_ok = CUP_MIN_SPAN <= bi - li <= CUP_MAX_SPAN
+                span_ok = _debug_log(tag, "cup_span_bars", bi - li,
+                                     f"{CUP_MIN_SPAN}-{CUP_MAX_SPAN}",
+                                     CUP_MIN_SPAN <= bi - li <= CUP_MAX_SPAN,
+                                     False, checks)
                 if not span_ok:
                     reason = ("Base too wide" if bi - li > CUP_MAX_SPAN
                               else "Base too short")
                 else:
                     rights = [p for p in peaks
                               if bi + RECOVERY_MIN_SPAN <= p <= bi + HANDLE_WINDOW]
-                    if not rights:
+                    if not _debug_log(tag, "right_lip_recovery",
+                                       f"{len(rights)} candidate(s)",
+                                       ">=1 recovery peak", bool(rights),
+                                       False, checks):
                         reason = "No right-lip recovery yet"
             if not reason:
                 ri = rights[0]
                 right_lip = closes[ri]
                 anchors["right lip"] = (ri, right_lip)
-                if abs(right_lip / left_lip - 1.0) > LIP_SYMMETRY_TOL:
+                lip_ok = _debug_log(tag, "lip_symmetry",
+                                    f"{abs(right_lip / left_lip - 1.0):.1%}",
+                                    f"within {LIP_SYMMETRY_TOL:.0%}",
+                                    abs(right_lip / left_lip - 1.0) <= LIP_SYMMETRY_TOL,
+                                    False, checks)
+                if not lip_ok:
                     reason = "Lips not symmetric (>5% apart)"
+                else:
+                    try:
+                        u_shape = _u_shape_ratio(closes, li, ri,
+                                                 left_lip, bottom)
+                    except ValueError:
+                        u_shape = 0.0
+                    u_ok = _debug_log(tag, "u_shape_ratio", f"{u_shape:.2f}",
+                                      f">={CUP_U_SHAPE_MIN:.2f} (rounded-U)",
+                                      u_shape >= CUP_U_SHAPE_MIN,
+                                      False, checks)
+                    if not u_ok:
+                        reason = (f"V-bottom rejected (U-shape {u_shape:.2f} "
+                                  f"< {CUP_U_SHAPE_MIN:.2f})")
 
             if not reason:
                 seg = closes[ri + 1:min(ri + 1 + HANDLE_WINDOW, n)]
@@ -430,65 +482,158 @@ def detect_cup_and_handle(candles: list[dict]) -> PatternMatch:
                     anchors["handle low"] = (h_low_idx, handle_low)
                     drop = (right_lip - handle_low) / right_lip
                     cup_height = right_lip - bottom
-                    if not (HANDLE_MIN_DROP <= drop <= HANDLE_MAX_DROP):
+                    handle_len = h_low_idx - ri
+                    handle_frac = ((right_lip - handle_low) / cup_height
+                                   if cup_height > 0 else 1.0)
+                    midpoint = bottom + 0.5 * cup_height
+                    drop_ok = _debug_log(tag, "handle_drop", f"{drop:.1%}",
+                                         f"{HANDLE_MIN_DROP:.0%}-{HANDLE_MAX_DROP:.0%}",
+                                         HANDLE_MIN_DROP <= drop <= HANDLE_MAX_DROP,
+                                         False, checks)
+                    upper_ok = _debug_log(tag, "handle_above_midpoint",
+                                          f"{handle_low:.2f}",
+                                          f"> {midpoint:.2f} (upper half)",
+                                          handle_low > midpoint,
+                                          False, checks)
+                    len_ok = _debug_log(tag, "handle_len_bars", handle_len,
+                                        f"{HANDLE_MIN_LEN}-{HANDLE_MAX_LEN}",
+                                        HANDLE_MIN_LEN <= handle_len <= HANDLE_MAX_LEN,
+                                        False, checks)
+                    frac_ok = _debug_log(tag, "handle_vs_cup_depth",
+                                         f"{handle_frac:.0%}",
+                                         f"<={HANDLE_MAX_CUP_FRACTION:.0%} of cup",
+                                         handle_frac <= HANDLE_MAX_CUP_FRACTION,
+                                         False, checks)
+                    if not drop_ok:
                         reason = (f"Handle drop too deep ({drop:.0%})"
                                   if drop > HANDLE_MAX_DROP
                                   else f"Handle too flat ({drop:.0%})")
-                    elif handle_low <= bottom + HANDLE_SHOULDER * cup_height:
+                    elif not upper_ok:
                         reason = "Handle reached too deep into the cup"
+                    elif not len_ok:
+                        reason = (f"Handle too long ({handle_len} bars)"
+                                  if handle_len > HANDLE_MAX_LEN
+                                  else f"Handle too short ({handle_len} bars)")
+                    elif not frac_ok:
+                        reason = (f"Handle exceeds {HANDLE_MAX_CUP_FRACTION:.0%} "
+                                  f"of cup depth ({handle_frac:.0%})")
                     elif last_idx - h_low_idx > HANDLE_RECENCY:
+                        _debug_log(tag, "handle_recency_bars",
+                                   last_idx - h_low_idx,
+                                   f"<={HANDLE_RECENCY}", False, False, checks)
                         reason = "Handle too old (not a live setup)"
                     elif closes[last_idx] <= handle_low:
+                        _debug_log(tag, "handle_recency_bars",
+                                   last_idx - h_low_idx,
+                                   f"<={HANDLE_RECENCY}", True, False, checks)
+                        _debug_log(tag, "recovery_above_handle_low",
+                                   f"{closes[last_idx]:.2f}",
+                                   f"> {handle_low:.2f}", False, False, checks)
                         reason = "No recovery after handle pullback yet"
                     else:
-                        cup_vol = volumes[li:ri + 1]
-                        handle_vol = volumes[ri + 1:h_low_idx + 1]
-                        cup_avg = sum(cup_vol) / len(cup_vol) if cup_vol else 0.0
-                        handle_avg = (sum(handle_vol) / len(handle_vol)
-                                      if handle_vol else 0.0)
-                        vol_ratio = (handle_avg / cup_avg) if cup_avg > 0 else 1.0
-                        metrics = {
-                            "cup_depth_pct": cup_depth * 100,
-                            "handle_drop_pct": drop * 100,
-                            "vol_ratio": vol_ratio,
-                            "prior_gain_pct": prior_gain * 100,
-                        }
-                        levels = [
-                            ("left lip", li, ri, left_lip),
-                            ("pivot", ri, last_idx, right_lip),
-                        ]
-                        if vol_ratio < VOL_HANDLE_MAX_RATIO:
-                            m = PatternMatch(
-                                "Cup & Handle", "FOUND",
-                                "Cup & Handle found — handle forming perfectly",
-                                5, anchors, levels, metrics,
-                                compute_risk(right_lip, handle_low,
-                                             cup_height))
-                            score = 4
-                        elif vol_ratio < VOL_DEVELOPING_RATIO:
-                            m = PatternMatch(
-                                "Cup & Handle", "DEVELOPING",
-                                "Handle developing — volume not fully dry "
-                                f"({vol_ratio:.2f}x)", 5, anchors, levels, metrics,
-                                compute_risk(right_lip, handle_low,
-                                             cup_height))
-                            score = 3
+                        _debug_log(tag, "handle_recency_bars",
+                                   last_idx - h_low_idx,
+                                   f"<={HANDLE_RECENCY}", True, False, checks)
+                        _debug_log(tag, "recovery_above_handle_low",
+                                   f"{closes[last_idx]:.2f}",
+                                   f"> {handle_low:.2f}", True, False, checks)
+                        half = max(1, (bi - li) // 2)
+                        first = volumes[li:li + half]
+                        second = volumes[max(bi - half + 1, li):bi + 1]
+                        f_avg = sum(first) / len(first) if first else 0.0
+                        s_avg = sum(second) / len(second) if second else 0.0
+                        base_dry = (s_avg / f_avg) if f_avg > 0 else 1.0
+                        base_dry_ok = _debug_log(
+                            tag, "cup_base_dry_ratio", f"{base_dry:.2f}x",
+                            "<=1.00x (dev<=1.15x)", base_dry <= 1.15,
+                            False, checks)
+                        handle_seg = volumes[ri + 1:h_low_idx + 1]
+                        sma_seg = vol_sma50[ri + 1:h_low_idx + 1]
+                        vol_vs_sma = _avg_vs_sma(handle_seg, sma_seg)
+                        vol_ok = _debug_log(
+                            tag, "handle_vol_vs_sma50", f"{vol_vs_sma:.2f}x",
+                            f"<{HANDLE_VOL_MAX_RATIO:.2f}x "
+                            f"(dev<{HANDLE_VOL_DEV_RATIO:.2f}x)",
+                            0 <= vol_vs_sma < HANDLE_VOL_MAX_RATIO,
+                            False, checks)
+                        vol_dev_ok = (0 <= vol_vs_sma < HANDLE_VOL_DEV_RATIO)
+                        if vol_vs_sma < 0:
+                            reason = "Not enough volume history for SMA50"
+                        elif not base_dry_ok:
+                            reason = (f"Base volume not drying "
+                                      f"({base_dry:.2f}x)")
                         else:
-                            m = PatternMatch(
-                                "Cup & Handle", "NO_PATTERN",
-                                f"Volume not drying up ({vol_ratio:.2f}x)",
-                                5, anchors, levels, metrics)
-                            score = 2
-                        if best is None or score > best[0]:
-                            best = (score, m)
-                        continue
+                            cup_vol = volumes[li:ri + 1]
+                            cup_avg = (sum(cup_vol) / len(cup_vol)
+                                       if cup_vol else 0.0)
+                            handle_avg = (sum(handle_seg) / len(handle_seg)
+                                          if handle_seg else 0.0)
+                            vol_ratio = ((handle_avg / cup_avg)
+                                         if cup_avg > 0 else 1.0)
+                            metrics = {
+                                "cup_depth_pct": cup_depth * 100,
+                                "handle_drop_pct": drop * 100,
+                                "handle_len_bars": handle_len,
+                                "handle_vs_cup_pct": handle_frac * 100,
+                                "u_shape_ratio": round(u_shape, 3),
+                                "base_dry_ratio": round(base_dry, 3),
+                                "handle_vol_vs_sma50": round(vol_vs_sma, 3),
+                                "vol_ratio": vol_ratio,
+                                "prior_gain_pct": prior_gain * 100,
+                            }
+                            levels = [
+                                ("left lip", li, ri, left_lip),
+                                ("pivot", ri, last_idx, right_lip),
+                            ]
+                            deep_volatile = cup_depth > CUP_MAX_DEPTH
+                            if vol_ok and not deep_volatile and base_dry <= 1.0:
+                                m = PatternMatch(
+                                    "Cup & Handle", "FOUND",
+                                    "Cup & Handle found — handle forming perfectly",
+                                    5, anchors, levels, metrics,
+                                    compute_risk(right_lip, handle_low,
+                                                 cup_height))
+                                score = 4
+                            elif vol_dev_ok or deep_volatile:
+                                why = []
+                                if deep_volatile:
+                                    why.append(f"deep cup {cup_depth:.0%}")
+                                if not vol_ok:
+                                    why.append(f"vol {vol_vs_sma:.2f}x")
+                                if base_dry > 1.0:
+                                    why.append(f"base {base_dry:.2f}x")
+                                m = PatternMatch(
+                                    "Cup & Handle", "DEVELOPING",
+                                    "Handle developing — " + ", ".join(why),
+                                    5, anchors, levels, metrics,
+                                    compute_risk(right_lip, handle_low,
+                                                 cup_height))
+                                score = 3
+                            else:
+                                m = PatternMatch(
+                                    "Cup & Handle", "NO_PATTERN",
+                                    "Volume not drying up "
+                                    f"({vol_vs_sma:.2f}x SMA50)",
+                                    5, anchors, levels, metrics)
+                                score = 2
+                            if best is None or score > best[0]:
+                                best = (score, m)
+                                best_checks = list(checks)
+                            continue
 
             if best is None or 2 > best[0]:
                 best = (2, PatternMatch(
                     "Cup & Handle", "NO_PATTERN", reason, 5, anchors, [],
                     {"cup_depth_pct": cup_depth * 100,
                      "prior_gain_pct": prior_gain * 100}))
+                best_checks = list(checks)
 
+    if debug and best is not None:
+        print(f"[Cup & Handle] evaluated {len(peaks)} peaks x "
+              f"{len(valleys)} valleys; best: {best[1].status} — "
+              f"{best[1].reason}", flush=True)
+        for line in best_checks:
+            print(line, flush=True)
     return best[1] if best else base
 
 
