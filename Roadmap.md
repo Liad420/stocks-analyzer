@@ -93,7 +93,7 @@
 - [x] Task 14.3: `shakeout_reclaim` (Wyckoff Spring) — 1-3% undercut of 20-bar low on expansion, reclaim within 3 bars + 1.5x SMA50 vol; stop = shakeout low -2%.
 
 ## Phase 15: Tier-2 Triggers [Milestone 3c, stepwise]
-- [ ] Task 15.1: `high_tight_flag` — +40-80% in 15-25 bars on 2x vol, 3-5 bar flag < 10% deep.
+- [x] Task 15.1: `high_tight_flag` — +40-80% in 15-25 bars on 2x vol, 3-5 bar flag < 10% deep.
 - [ ] Task 15.2: `first_pullback_10ema` — 3-8 bars post-breakout, low touches 10EMA +/-1%, upper-half close on < SMA50 vol, holds pivot -3%.
 - [ ] Task 15.3: `donchian_55_high` — Close = max(Close, 55) + vol > 1.5x SMA50 + ATR% < 4%; confluence bonus +15.
 - [ ] Task 15.4: `adx_dmi_gate` — ADX(14) > 20 and +DI > -DI as score multiplier (filter, not standalone alert).

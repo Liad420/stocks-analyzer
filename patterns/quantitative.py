@@ -566,6 +566,116 @@ def shakeout_reclaim(data, debug=False):
                         {}, [], metrics)
 
 
+def high_tight_flag(data, debug=False):
+    """High-Tight Flag / power pivot (Phase 15.1).
+
+    Pole: +40-80% run in 15-25 bars ending 3-5 bars ago, on pole volume
+    >= 2x the pre-pole baseline (up to 50 bars ending at the pole start,
+    so the pole never inflates its own benchmark). Flag: last 3-5 bars
+    drift < 10% deep, hold above the
+    pole midpoint, on drying volume. FOUND: all gates pass. DEVELOPING:
+    strong pole (+35%+) with flag <= 12% and vol <= 1.1x. Stop = flag low
+    - 2%, entry = flag high (breakout pivot).
+    """
+    df = _norm(data)
+    n = len(df)
+    base = PatternMatch("High-Tight Flag", "NO_PATTERN",
+                        "Not enough history (need 40 bars)", 2,
+                        {}, [], {"bars": n})
+    if n < 40:
+        return base
+    close = df["close"]
+    vol = df["volume"]
+    vsma = vol.rolling(50, min_periods=50).mean()
+    vsma_now = float(vsma.iloc[-1]) if not bool(vsma.isna().iloc[-1]) else float(vol.tail(50).mean())
+    if vsma_now <= 0:
+        vsma_now = max(float(vol.tail(50).mean()), 1.0)
+    best = None
+    for flag_len in (3, 4, 5):
+        top = n - flag_len
+        for pole_len in range(15, 26):
+            start = top - pole_len
+            if start < 10:
+                continue
+            # Volume baseline: up to 50 bars ending at the pole start, so the
+            # pole never inflates its own benchmark (a 20-bar pole at 2.5x
+            # base volume only reads ~1.6x against a self-inclusive SMA50).
+            pre = vol.iloc[max(0, start - 50):start]
+            baseline = float(pre.mean()) if len(pre) >= 10 else 0.0
+            if baseline <= 0:
+                continue
+            seg = df.iloc[start:top]
+            p0 = float(seg["close"].iloc[0])
+            p1 = float(seg["close"].iloc[-1])
+            if p0 <= 0:
+                continue
+            gain = p1 / p0 - 1.0
+            pole_vol = float(seg["volume"].mean())
+            pole_volx = pole_vol / baseline
+            flag = df.iloc[top:]
+            fhi = float(flag["high"].max())
+            flo = float(flag["low"].min())
+            fcl = float(flag["close"].iloc[-1])
+            depth = (fhi - flo) / fhi if fhi > 0 else 1.0
+            mid = (p0 + p1) / 2.0
+            flag_vol = float(flag["volume"].mean())
+            flag_volx = flag_vol / baseline if baseline > 0 else 9.0
+            holds = fcl > mid
+            gain_ok = 0.40 <= gain <= 0.80
+            gain_dev = 0.35 <= gain < 0.40 or 0.80 < gain <= 0.95
+            depth_ok = depth <= 0.10
+            depth_dev = depth <= 0.12
+            vol_ok = pole_volx >= 2.0 and flag_volx <= 1.0
+            vol_dev = pole_volx >= 1.5 and flag_volx <= 1.1
+            score = 0.0
+            score += 35.0 if gain_ok else (20.0 if gain_dev else 0.0)
+            score += 25.0 if depth_ok else (12.0 if depth_dev else 0.0)
+            score += 15.0 if pole_volx >= 2.0 else (8.0 if pole_volx >= 1.5 else 0.0)
+            score += 15.0 if flag_volx <= 1.0 else (8.0 if flag_volx <= 1.1 else 0.0)
+            score += 10.0 if holds else 0.0
+            score = round(min(100.0, max(0.0, score)), 1)
+            ok = gain_ok and depth_ok and vol_ok and holds
+            near = (gain_ok or gain_dev) and (depth_ok or depth_dev) and vol_dev and holds
+            status = "FOUND" if ok else ("DEVELOPING" if near else "NO_PATTERN")
+            if best is None or (score > best[0]):
+                best = (score, status, gain, pole_len, flag_len, start, top,
+                        p0, p1, pole_volx, fhi, flo, fcl, depth, flag_volx, holds)
+    score, status, gain, pole_len, flag_len, start, top, p0, p1, pole_volx, \
+        fhi, flo, fcl, depth, flag_volx, holds = best
+    metrics = {"pole_gain_pct": round(gain * 100, 2),
+               "pole_len_bars": pole_len, "pole_start": start,
+               "pole_top": top - 1,
+               "pole_volx": round(pole_volx, 2),
+               "flag_len_bars": flag_len,
+               "flag_high": round(fhi, 2), "flag_low": round(flo, 2),
+               "flag_depth_pct": round(depth * 100, 2),
+               "flag_volx": round(flag_volx, 2),
+               "holds_above_midpoint": holds,
+               "close": round(float(close.iloc[-1]), 2),
+               "confidence_score": score, "bars": n}
+    if debug:
+        print(f"[HTF] gain={gain:.1%} pole={pole_len} flag={flag_len} "
+              f"depth={depth:.1%} pole_volx={pole_volx:.1f} "
+              f"flag_volx={flag_volx:.2f} holds={holds} "
+              f"status={status} score={score}", flush=True)
+    if status == "NO_PATTERN":
+        return PatternMatch("High-Tight Flag", "NO_PATTERN",
+                            f"No power pole (+40-80%/15-25b): best {gain:.1%}",
+                            2, {}, [], metrics)
+    stop = flo * 0.98
+    risk = compute_risk(fhi, stop, fhi - stop, fhi)
+    anchors = {"pole_base": (start, round(p0, 2)),
+               "pole_top": (top - 1, round(p1, 2)),
+               "flag_high": (n - 1, round(fhi, 2))}
+    reason = (f"High-tight flag: +{gain:.0%} pole in {pole_len} bars "
+              f"on {pole_volx:.1f}x vol, {flag_len}-bar flag "
+              f"{depth:.1%} deep" if status == "FOUND"
+              else f"Power pole forming: +{gain:.0%}, flag {depth:.1%} "
+              f"(pole_volx={pole_volx:.1f} flag_volx={flag_volx:.2f})")
+    return PatternMatch("High-Tight Flag", status, reason, 2,
+                        anchors, [], metrics, risk)
+
+
 QUANT_DETECTORS = (minervini_trend_template, ttm_squeeze, pocket_pivot,
                    vcp_contraction, rs_new_high_mansfield,
-                   shakeout_reclaim)
+                   shakeout_reclaim, high_tight_flag)

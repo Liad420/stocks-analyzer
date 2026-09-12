@@ -37,6 +37,7 @@ from .geometric import (
 from .quantitative import (
     QUANT_DETECTORS, minervini_trend_template, ttm_squeeze, pocket_pivot,
     vcp_contraction, rs_new_high_mansfield, shakeout_reclaim,
+    high_tight_flag,
 )
 
 DETECTORS = (detect_cup_and_handle, detect_double_bottom,
@@ -151,6 +152,7 @@ __all__ = [
     "STRICT_PRESET", "LOOSE_PRESET",
     "minervini_trend_template", "ttm_squeeze", "pocket_pivot",
     "vcp_contraction", "rs_new_high_mansfield", "shakeout_reclaim",
+    "high_tight_flag",
     "_local_extrema", "_debug_log", "_sma", "_sma_safe", "_avg_vs_sma",
     "_u_shape_ratio", "_channel_stats", "compute_risk",
     "to_unified_dict", "candles_to_df", "df_to_candles",
