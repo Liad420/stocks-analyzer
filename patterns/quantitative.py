@@ -676,6 +676,127 @@ def high_tight_flag(data, debug=False):
                         anchors, [], metrics, risk)
 
 
+def first_pullback_10ema(data, debug=False):
+    """First pullback / 10EMA bounce (Phase 15.2).
+
+    Breakout bar 3-8 bars ago: close breaks the prior 50-bar high on
+    expansion (>= 1.3x pre-breakout average for FOUND, >= 1.0x for
+    DEVELOPING). Pullback (last bar): low touches EMA10 within +/-1%
+    (<= 2% DEVELOPING), close in the upper half of the daily range on
+    dry volume (<= 1.0x SMA50, <= 1.15x DEVELOPING), and holds above
+    pivot - 3%. Stop = min(pullback low, pivot*0.97) - 2% buffer.
+    """
+    df = _norm(data)
+    n = len(df)
+    base = PatternMatch("First Pullback 10EMA", "NO_PATTERN",
+                        "Not enough history (need 70 bars)", 2,
+                        {}, [], {"bars": n})
+    if n < 70:
+        return base
+    close = df["close"]
+    high = df["high"]
+    low = df["low"]
+    vol = df["volume"]
+    ema10 = _ema_s(close, 10)
+    vsma = vol.rolling(50, min_periods=50).mean()
+    vsma_now = float(vsma.iloc[-1]) if not bool(vsma.isna().iloc[-1]) else float(vol.tail(50).mean())
+    if vsma_now <= 0:
+        vsma_now = max(float(vol.tail(50).mean()), 1.0)
+    last_high = float(high.iloc[-1])
+    last_low = float(low.iloc[-1])
+    last_close = float(close.iloc[-1])
+    last_vol = float(vol.iloc[-1])
+    ema_now = float(ema10.iloc[-1])
+    day_range = last_high - last_low
+    upper_ratio = ((last_close - last_low) / day_range
+                   if day_range > 0 else 0.5)
+    touch_pct = (abs(last_low - ema_now) / ema_now
+                 if ema_now > 0 else 1.0)
+    pull_volx = last_vol / vsma_now if vsma_now > 0 else 9.0
+    best = None
+    for k in range(max(50, n - 9), n - 3):
+        bars_since = (n - 1) - k
+        if not 3 <= bars_since <= 8:
+            continue
+        prior = df.iloc[max(0, k - 50):k]
+        if len(prior) < 20:
+            continue
+        pivot = float(prior["high"].max())
+        if pivot <= 0:
+            continue
+        bclose = float(close.iloc[k])
+        bvol = float(vol.iloc[k])
+        pre_avg = float(prior["volume"].mean())
+        bvolx = bvol / pre_avg if pre_avg > 0 else 0.0
+        broke = bclose > pivot
+        broke_dev = pivot * 0.995 <= bclose <= pivot and bvolx >= 1.3
+        bvol_ok = bvolx >= 1.3
+        bvol_dev = bvolx >= 1.0
+        touch_ok = touch_pct <= 0.01
+        touch_dev = touch_pct <= 0.02
+        upper_ok = upper_ratio >= 0.5
+        dry_ok = pull_volx <= 1.0
+        dry_dev = pull_volx <= 1.15
+        holds = last_low >= pivot * 0.97
+        score = 0.0
+        score += 15.0 if broke else (7.0 if broke_dev else 0.0)
+        score += 15.0 if bvol_ok else (8.0 if bvol_dev else 0.0)
+        score += 25.0 if touch_ok else (12.0 if touch_dev else 0.0)
+        score += 15.0 if upper_ok else 0.0
+        score += 15.0 if dry_ok else (8.0 if dry_dev else 0.0)
+        score += 15.0 if holds else 0.0
+        score = round(min(100.0, max(0.0, score)), 1)
+        ok = broke and bvol_ok and touch_ok and upper_ok and dry_ok and holds
+        near = (broke or broke_dev) and (bvol_ok or bvol_dev) and (
+            touch_ok or touch_dev) and dry_dev and holds
+        status = "FOUND" if ok else ("DEVELOPING" if near else "NO_PATTERN")
+        if best is None or score > best[0]:
+            best = (score, status, k, bars_since, pivot, bclose, bvolx,
+                    broke, broke_dev)
+    if best is None:
+        m = {"close": round(last_close, 2), "bars": n,
+             "confidence_score": 0.0}
+        return PatternMatch("First Pullback 10EMA", "NO_PATTERN",
+                            "No Donchian breakout 3-8 bars ago", 2,
+                            {}, [], m)
+    score, status, k, bars_since, pivot, bclose, bvolx, broke, broke_dev = best
+    metrics = {"breakout_idx": k,
+               "bars_since_breakout": bars_since,
+               "pivot": round(pivot, 2),
+               "breakout_close": round(bclose, 2),
+               "breakout_volx": round(bvolx, 2),
+               "ema10": round(ema_now, 2),
+               "touch_pct": round(touch_pct * 100, 2),
+               "upper_half_ratio": round(upper_ratio, 2),
+               "pullback_volx_sma50": round(pull_volx, 2),
+               "holds_pivot_minus_3pct": bool(last_low >= pivot * 0.97),
+               "close": round(last_close, 2),
+               "confidence_score": score, "bars": n}
+    if debug:
+        print(f"[PB10] breakout={k} ({bars_since}b ago) pivot={pivot:.2f} "
+              f"bclose={bclose:.2f} bvolx={bvolx:.1f} ema10={ema_now:.2f} "
+              f"touch={touch_pct:.2%} upper={upper_ratio:.2f} "
+              f"volx={pull_volx:.2f} status={status} score={score}",
+              flush=True)
+    if status == "NO_PATTERN":
+        return PatternMatch("First Pullback 10EMA", "NO_PATTERN",
+                            f"No 10EMA pullback setup (touch={touch_pct:.2%}, "
+                            f"upper={upper_ratio:.2f}, volx={pull_volx:.2f})",
+                            2, {}, [], metrics)
+    stop_base = min(last_low, pivot * 0.97)
+    stop = stop_base * 0.98
+    risk = compute_risk(last_close, stop, last_close - stop, last_close)
+    anchors = {"breakout": (k, round(bclose, 2)),
+               "pullback_low": (n - 1, round(last_low, 2))}
+    reason = (f"10EMA bounce {bars_since} bars after breakout "
+              f"(touch={touch_pct:.2%}, upper-half, vol {pull_volx:.2f}x)"
+              if status == "FOUND"
+              else f"Pullback forming: touch={touch_pct:.2%} "
+              f"upper={upper_ratio:.2f} volx={pull_volx:.2f}")
+    return PatternMatch("First Pullback 10EMA", status, reason, 2,
+                        anchors, [], metrics, risk)
+
+
 QUANT_DETECTORS = (minervini_trend_template, ttm_squeeze, pocket_pivot,
                    vcp_contraction, rs_new_high_mansfield,
-                   shakeout_reclaim, high_tight_flag)
+                   shakeout_reclaim, high_tight_flag, first_pullback_10ema)
