@@ -36,6 +36,7 @@ from .geometric import (
 )
 from .quantitative import (
     QUANT_DETECTORS, minervini_trend_template, ttm_squeeze, pocket_pivot,
+    vcp_contraction,
 )
 
 DETECTORS = (detect_cup_and_handle, detect_double_bottom,
@@ -94,7 +95,15 @@ def scan_all_patterns(data, debug=False):
     mini = by_name.get("Minervini Trend Template")
     pocket = by_name.get("Pocket Pivot")
     ttm = by_name.get("TTM Squeeze")
-    if (mini and pocket and mini.get("detected")
+    vcp = by_name.get("VCP Contraction")
+    if (mini and pocket and vcp and mini.get("detected")
+            and pocket.get("detected") and vcp.get("detected")):
+        for u in all_unified:
+            if u["pattern"] in ("Minervini Trend Template", "Pocket Pivot",
+                                "VCP Contraction"):
+                u["score"] = round(min(100.0, u["score"] + 10.0), 1)
+                u["metrics"]["confluence"] = "Minervini+VCP+Pocket A+"
+    elif (mini and pocket and mini.get("detected")
             and pocket.get("detected")):
         for u in all_unified:
             if u["pattern"] in ("Minervini Trend Template", "Pocket Pivot"):
@@ -122,6 +131,7 @@ __all__ = [
     "cup_and_handle_strict", "cup_and_handle_loose",
     "STRICT_PRESET", "LOOSE_PRESET",
     "minervini_trend_template", "ttm_squeeze", "pocket_pivot",
+    "vcp_contraction",
     "_local_extrema", "_debug_log", "_sma", "_sma_safe", "_avg_vs_sma",
     "_u_shape_ratio", "_channel_stats", "compute_risk",
     "to_unified_dict", "candles_to_df", "df_to_candles",

@@ -87,7 +87,7 @@
 - [x] Task 13.3: `pocket_pivot` — up-day, vol > max(down-day vol, 10d), upper-half close, within 3% of EMA10/SMA50 or constructive base, not extended > 5% past pivot.
 
 ## Phase 14: Tier-1 Additions — Contraction / RS / Reclaim [Milestone 3b, stepwise]
-- [ ] Task 14.1: `vcp_contraction` (Minervini) — 2-4 contractions over 30-60 bars, ATR(10)/range shrinks > 20% per leg, price range < 6%, volume dries vs SMA50.
+- [x] Task 14.1: `vcp_contraction` (Minervini) — 2-4 contractions over 30-60 bars, ATR(10)/range shrinks > 20% per leg, price range < 6%, volume dries vs SMA50.
 - [ ] Task 14.2: `rs_new_high_mansfield` + market regime gate — RS = Close/SPY, Mansfield = RS/SMA200(RS)-1 > 0, RS 52w rank >= 80, SPY > SMA200 => MARKET_RISK_ON.
 - [ ] Task 14.3: `shakeout_reclaim` (Wyckoff Spring) — 1-3% undercut of 20-bar low on expansion, reclaim within 3 bars + 1.5x SMA50 vol; stop = shakeout low -2%.
 

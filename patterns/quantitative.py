@@ -246,4 +246,103 @@ def pocket_pivot(data, debug=False):
                         {"pivot": (i, round(cc, 2))}, [], metrics, risk)
 
 
-QUANT_DETECTORS = (minervini_trend_template, ttm_squeeze, pocket_pivot)
+def vcp_contraction(data, debug=False):
+    """Volatility Contraction Pattern (Phase 14.1): T1 > T2 > T3 range
+    shrink >= 20% per leg over 60 bars, tight T3 <= 6%, dry volume."""
+    df = _norm(data)
+    n = len(df)
+    base = PatternMatch("VCP Contraction", "NO_PATTERN",
+                        "Not enough history (need 75 bars)", 2,
+                        {}, [], {"bars": n})
+    if n < 75:
+        return base
+    h = df["high"]
+    lo = df["low"]
+    c = df["close"]
+    v = df["volume"]
+    prev_c = c.shift(1)
+    tr = ((h - lo).abs()
+          .combine((h - prev_c).abs(), max)
+          .combine((lo - prev_c).abs(), max))
+    atr10 = tr.ewm(alpha=1.0 / 10.0, min_periods=10, adjust=False).mean()
+    sma50 = _sma_s(c, 50)
+    W = 60
+    i = n - 1
+    i0 = n - W
+    segs = [(i0, i0 + 20), (i0 + 20, i0 + 40), (i0 + 40, n)]
+    ranges, atrs, vols = [], [], []
+    for s, e in segs:
+        seg_h = float(h.iloc[s:e].max())
+        seg_l = float(lo.iloc[s:e].min())
+        seg_med = float(c.iloc[s:e].median())
+        rng = (seg_h - seg_l) / seg_med if seg_med > 0 else 1.0
+        ranges.append(rng)
+        atrs.append(float(atr10.iloc[s:e].mean()))
+        vols.append(float(v.iloc[s:e].mean()))
+    r1, r2, r3 = ranges
+    shrink12 = (r1 - r2) / r1 if r1 > 0 else 0.0
+    shrink23 = (r2 - r3) / r2 if r2 > 0 else 0.0
+    atr12 = (atrs[0] - atrs[1]) / atrs[0] if atrs[0] > 0 else 0.0
+    atr23 = (atrs[1] - atrs[2]) / atrs[1] if atrs[1] > 0 else 0.0
+    cc = float(c.iloc[i])
+    sma50_last = float(sma50.iloc[i])
+    vol_sma = float(v.tail(50).mean())
+    t3_vol_ratio = vols[2] / vol_sma if vol_sma > 0 else 1.0
+    vol_dry = t3_vol_ratio < 1.0 and vols[2] < vols[0]
+    wh = float(h.iloc[i0:].max())
+    t3_low = float(lo.iloc[i0 + 40:n].min())
+    holds_high = (wh - cc) / wh <= 0.15 if wh > 0 else False
+    above_sma = cc > sma50_last
+    score = 0.0
+    score += 15.0 * max(0.0, min(1.0, shrink12 / 0.20))
+    score += 15.0 * max(0.0, min(1.0, shrink23 / 0.20))
+    score += 10.0 * max(0.0, min(1.0, atr12 / 0.20))
+    score += 10.0 * max(0.0, min(1.0, atr23 / 0.20))
+    score += 20.0 if r3 <= 0.06 else 20.0 * max(0.0, 1.0 - (r3 - 0.06) / 0.06)
+    score += 15.0 if vol_dry else (7.0 if t3_vol_ratio < 1.1 else 0.0)
+    score += 8.0 if holds_high else 0.0
+    score += 7.0 if above_sma else 0.0
+    score = round(min(100.0, max(0.0, score)), 1)
+    metrics = {"t1_range_pct": round(r1 * 100, 2),
+               "t2_range_pct": round(r2 * 100, 2),
+               "t3_range_pct": round(r3 * 100, 2),
+               "shrink_t1_t2_pct": round(shrink12 * 100, 2),
+               "shrink_t2_t3_pct": round(shrink23 * 100, 2),
+               "atr_t1": round(atrs[0], 2),
+               "atr_t2": round(atrs[1], 2),
+               "atr_t3": round(atrs[2], 2),
+               "atr_shrink_t1_t2_pct": round(atr12 * 100, 2),
+               "atr_shrink_t2_t3_pct": round(atr23 * 100, 2),
+               "t3_vol_vs_sma50": round(t3_vol_ratio, 2),
+               "vol_drying_t3_lt_t1": bool(vols[2] < vols[0]),
+               "holds_near_high": bool(holds_high),
+               "above_sma50": bool(above_sma),
+               "close": round(cc, 2),
+               "confidence_score": score, "bars": n}
+    if debug:
+        print(f"[VCP] ranges {r1:.1%}->{r2:.1%}->{r3:.1%} "
+              f"shrink {shrink12:.0%}/{shrink23:.0%} "
+              f"atr {atr12:.0%}/{atr23:.0%} volx{t3_vol_ratio:.2f} "
+              f"high={holds_high} sma={above_sma} score={score}",
+              flush=True)
+    shrink_ok = shrink12 >= 0.20 and shrink23 >= 0.20
+    tight_ok = r3 <= 0.06
+    if shrink_ok and tight_ok and vol_dry:
+        status, reason = ("FOUND", "VCP: volatility contracting T1>T2>T3 "
+                                    "with tight dry T3")
+    elif ((shrink12 >= 0.15 or shrink23 >= 0.15) and r3 <= 0.08
+            and t3_vol_ratio < 1.1):
+        status, reason = ("DEVELOPING", "VCP forming: partial contraction "
+                                        "with tightening range")
+    else:
+        status, reason = ("NO_PATTERN",
+                          "No VCP: needs T1>T2>T3 >20% shrink + tight dry T3")
+    risk = {}
+    if status != "NO_PATTERN":
+        risk = compute_risk(cc, t3_low, cc - t3_low, cc)
+    return PatternMatch("VCP Contraction", status, reason, 2,
+                        {"pivot": (i, round(cc, 2))}, [], metrics, risk)
+
+
+QUANT_DETECTORS = (minervini_trend_template, ttm_squeeze, pocket_pivot,
+                   vcp_contraction)
