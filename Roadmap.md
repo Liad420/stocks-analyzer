@@ -68,3 +68,39 @@
 - [x] Fix 10.3: flag NO_PATTERN now exposes deepest-candidate gate trail (`debug=True` prints it; `base.metrics["debug_checks"]` carries it) — was silently discarded, making near-miss audits impossible. *(Done 2026-09-10.)*
 - [x] Fix 10.4: pole volume baseline bug — compared pole avg against the SMA *during* the pole (average rises with the pole itself, diluting the ratio ~1.5x -> ~0.9x and rejecting genuine poles). Now compares against pre-pole SMA at index i-1, per spec "pole volume above the 20/50-day average". *(Done 2026-09-10, audited 40-ticker main universe: ABNB 1.36x FAIL -> 1.84x/1.70x PASS. Remaining rejects verified genuine: NVDA 0.90x, MRVL 0.90x/0.52x, MSFT 1.23x weak-volume poles; PLTR/AEM/ABNB marginal close-in-top-half misses.)*
 
+## Phase 11: Modular File Refactoring [Milestone 1]
+- [x] Task 11.1: Create `patterns/__init__.py` exposing `scan_all_patterns(df, debug)` + full backward-compat re-exports (`PatternMatch`, `evaluate_all`, `DETECTORS`, `detect_*`, `_sma`, `compute_risk`).
+- [x] Task 11.2: Create `patterns/base_helpers.py` (PatternMatch, STATUS_RANK, all shared params, `_local_extrema`/`find_peaks`, `_sma`/`_sma_safe`, `_debug_log`, `_avg_vs_sma`, `_u_shape_ratio`, `_channel_stats`, `compute_risk`, `to_unified_dict`, candles<->DataFrame adapters).
+- [x] Task 11.3: Create `patterns/geometric.py` — verbatim move of 5 existing detectors (Cup & Handle, Double Bottom, Ascending Triangle, Bull Flag, Flat Base), zero logic change.
+- [x] Task 11.4: Create `patterns/quantitative.py` — stubs for Minervini / TTM Squeeze / Pocket Pivot (full math in Phase 13).
+- [x] Task 11.5: Retire `patterns.py` monolith to `legacy/patterns_monolith_backup.py` (import conflict: `patterns.py` file shadows `patterns/` package); verify `bulk_scanner` / `charting` / `telegram_bot` / `test_patterns.py` import from package with zero changes.
+
+## Phase 12: Geometric Upgrades [Milestone 2]
+- [x] Task 12.1: `cup_and_handle_strict` — CANSLIM textbook: depth 12-33%, U-shape >= 0.30, prior +20%, span 30-200 bars, handle 5-25 bars, drop 2-12%, <= 50% cup depth, handle vol < 1.0x SMA50, base dry <= 1.0x.
+- [x] Task 12.2: `cup_and_handle_loose` — volatility-adapted: depth to 45%, U-shape >= 0.18 (V-ish allowed), handle drop <= 25% or <= 50% cup depth, vol <= 1.15x.
+- [x] Task 12.3: Shared `_cup_core(candles, preset)` engine + weighted `confidence_score` 0-100 (FOUND >= 75, DEVELOPING >= 50); legacy `detect_cup_and_handle` kept as Strict alias.
+- [x] Task 12.4: Bull Flag unchanged (Task 9.3 institutional) + `score` wrapper; no DB/API/Telegram changes.
+
+## Phase 13: Quantitative Formations — Core 3 [Milestone 3a]
+- [x] Task 13.1: `minervini_trend_template` — Close > SMA50 > SMA150 > SMA200, SMA200 up 20d, price > all three SMAs, within 25% of 252d high, +25-30% above 252d low, volume/RS confirm. Vectorized pandas.
+- [x] Task 13.2: `ttm_squeeze` — BB(20, 2.0) inside KC(20, 1.5xATR), squeeze_on/off/fire + momentum histogram (linreg of Close-SMA20, 20 bars).
+- [x] Task 13.3: `pocket_pivot` — up-day, vol > max(down-day vol, 10d), upper-half close, within 3% of EMA10/SMA50 or constructive base, not extended > 5% past pivot.
+
+## Phase 14: Tier-1 Additions — Contraction / RS / Reclaim [Milestone 3b, stepwise]
+- [ ] Task 14.1: `vcp_contraction` (Minervini) — 2-4 contractions over 30-60 bars, ATR(10)/range shrinks > 20% per leg, price range < 6%, volume dries vs SMA50.
+- [ ] Task 14.2: `rs_new_high_mansfield` + market regime gate — RS = Close/SPY, Mansfield = RS/SMA200(RS)-1 > 0, RS 52w rank >= 80, SPY > SMA200 => MARKET_RISK_ON.
+- [ ] Task 14.3: `shakeout_reclaim` (Wyckoff Spring) — 1-3% undercut of 20-bar low on expansion, reclaim within 3 bars + 1.5x SMA50 vol; stop = shakeout low -2%.
+
+## Phase 15: Tier-2 Triggers [Milestone 3c, stepwise]
+- [ ] Task 15.1: `high_tight_flag` — +40-80% in 15-25 bars on 2x vol, 3-5 bar flag < 10% deep.
+- [ ] Task 15.2: `first_pullback_10ema` — 3-8 bars post-breakout, low touches 10EMA +/-1%, upper-half close on < SMA50 vol, holds pivot -3%.
+- [ ] Task 15.3: `donchian_55_high` — Close = max(Close, 55) + vol > 1.5x SMA50 + ATR% < 4%; confluence bonus +15.
+- [ ] Task 15.4: `adx_dmi_gate` — ADX(14) > 20 and +DI > -DI as score multiplier (filter, not standalone alert).
+
+## Phase 16: Integration, Unified Schema & Verification [Milestone 4]
+- [x] Task 16.1: Unified dict for ALL detectors: `{pattern, detected, grade Strict|Loose|Quantitative, score 0-100, pivot_price, stop_loss, metrics}`.
+- [x] Task 16.2: `scan_all_patterns(df, debug)` accepts `list[dict]` + `pd.DataFrame`, returns `(best_unified, all_unified, legacy_matches)`; confluence `Minervini+VCP+Pocket >= 90 (A+)`, `TTM fire+Pocket >= 85`.
+- [x] Task 16.3: Regression — synthetic U-cup Strict FOUND / Loose FOUND, V-cup Strict REJECT / Loose DEVELOPING, flat NO_PATTERN, flag FOUND, Minervini/TTM/Pocket synthetic FOUND; `test_patterns.py` green.
+- [ ] Task 16.4: Live `python -m patterns --live AAPL` (252 bars) no crash, debug trail intact; update `bulk_scanner.py` docstring only.
+
+
