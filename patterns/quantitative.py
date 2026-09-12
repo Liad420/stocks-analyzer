@@ -880,7 +880,81 @@ def donchian_55_high(data, debug=False):
                         reason, 2, anchors, [], metrics, risk)
 
 
+def adx_dmi_gate(data, debug=False):
+    """ADX(14)/DMI trend gate (Phase 15.4) — filter, not a standalone alert.
+
+    Wilder ADX(14): +DM/-DM and True Range smoothed with alpha=1/14,
+    +DI/-DI = 100*sDM/sTR, DX = 100*|+DI−-DI|/(+DI+-DI), ADX = Wilder
+    mean of DX. FOUND (trending): ADX > 20 and +DI > -DI -> multiplier
+    1.0. DEVELOPING (firming): ADX > 15 -> multiplier 0.8. Otherwise
+    chop -> multiplier 0.5. scan_all_patterns multiplies every other
+    detected score by this (post-bonus) and never picks this gate as
+    best. No trade risk block — a filter has no entry/stop.
+    """
+    df = _norm(data)
+    n = len(df)
+    base = PatternMatch("ADX/DMI Gate", "NO_PATTERN",
+                        "Not enough history (need 40 bars)", 2,
+                        {}, [], {"bars": n})
+    if n < 40:
+        return base
+    high = df["high"]
+    low = df["low"]
+    close = df["close"]
+    prev_high = high.shift(1)
+    prev_low = low.shift(1)
+    prev_close = close.shift(1)
+    up_move = high - prev_high
+    down_move = prev_low - low
+    plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
+    minus_dm = down_move.where((down_move > up_move) & (down_move > 0), 0.0)
+    tr = pd.concat([(high - low).abs(), (high - prev_close).abs(),
+                    (low - prev_close).abs()], axis=1).max(axis=1)
+    alpha = 1.0 / 14.0
+    str_ = tr.ewm(alpha=alpha, adjust=False).mean().replace(0.0, np.nan)
+    splus = plus_dm.ewm(alpha=alpha, adjust=False).mean()
+    sminus = minus_dm.ewm(alpha=alpha, adjust=False).mean()
+    plus_di = (100.0 * splus / str_).fillna(0.0)
+    minus_di = (100.0 * sminus / str_).fillna(0.0)
+    di_sum = (plus_di + minus_di).replace(0.0, np.nan)
+    dx = (100.0 * (plus_di - minus_di).abs() / di_sum).fillna(0.0)
+    adx = dx.ewm(alpha=alpha, adjust=False).mean()
+    adx_now = float(adx.iloc[-1])
+    plus_now = float(plus_di.iloc[-1])
+    minus_now = float(minus_di.iloc[-1])
+    trending = bool(adx_now > 20.0 and plus_now > minus_now)
+    firming = bool(adx_now > 15.0)
+    mult = 1.0 if trending else (0.8 if firming else 0.5)
+    score = round(min(100.0, 60.0 * min(1.0, adx_now / 25.0)
+                      + (40.0 if plus_now > minus_now else 0.0)), 1)
+    metrics = {"adx14": round(adx_now, 2),
+               "plus_di14": round(plus_now, 2),
+               "minus_di14": round(minus_now, 2),
+               "trending": trending,
+               "multiplier": mult,
+               "close": round(float(close.iloc[-1]), 2),
+               "confidence_score": score, "bars": n}
+    if debug:
+        print(f"[ADX] adx={adx_now:.1f} +DI={plus_now:.1f} "
+              f"-DI={minus_now:.1f} trending={trending} x{mult}",
+              flush=True)
+    if trending:
+        return PatternMatch("ADX/DMI Gate", "FOUND",
+                            f"Trend filter pass: ADX {adx_now:.1f} > 20, "
+                            f"+DI {plus_now:.1f} > -DI {minus_now:.1f} "
+                            f"(x{mult})", 2, {}, [], metrics)
+    if firming:
+        return PatternMatch("ADX/DMI Gate", "DEVELOPING",
+                            f"Trend firming: ADX {adx_now:.1f} "
+                            f"(+DI {plus_now:.1f}/-DI {minus_now:.1f}, x{mult})",
+                            2, {}, [], metrics)
+    return PatternMatch("ADX/DMI Gate", "NO_PATTERN",
+                        f"Chop filter: ADX {adx_now:.1f} "
+                        f"(+DI {plus_now:.1f}/-DI {minus_now:.1f}, x{mult})",
+                        2, {}, [], metrics)
+
+
 QUANT_DETECTORS = (minervini_trend_template, ttm_squeeze, pocket_pivot,
                    vcp_contraction, rs_new_high_mansfield,
                    shakeout_reclaim, high_tight_flag, first_pullback_10ema,
-                   donchian_55_high)
+                   donchian_55_high, adx_dmi_gate)

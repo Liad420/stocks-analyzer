@@ -37,7 +37,7 @@ from .geometric import (
 from .quantitative import (
     QUANT_DETECTORS, minervini_trend_template, ttm_squeeze, pocket_pivot,
     vcp_contraction, rs_new_high_mansfield, shakeout_reclaim,
-    high_tight_flag, first_pullback_10ema, donchian_55_high,
+    high_tight_flag, first_pullback_10ema, donchian_55_high, adx_dmi_gate,
 )
 
 DETECTORS = (detect_cup_and_handle, detect_double_bottom,
@@ -145,7 +145,18 @@ def scan_all_patterns(data, debug=False, benchmark=None):
                 u["metrics"]["confluence"] = "Donchian 55-high confirm +15"
         if "confluence" not in don["metrics"]:
             don["metrics"]["confluence"] = "Donchian 55-high donor"
-    scored = [(u["score"] if u["detected"] else -1.0, u)
+    gate = by_name.get("ADX/DMI Gate")
+    if gate:
+        mult = float(gate["metrics"].get("multiplier", 1.0))
+        gate["metrics"]["applied_as"] = "score multiplier (filter, not alert)"
+        if mult != 1.0:
+            for u in all_unified:
+                if u["pattern"] == "ADX/DMI Gate":
+                    continue
+                u["score"] = round(max(0.0, min(100.0, u["score"] * mult)), 1)
+                u["metrics"]["trend_gate_x"] = mult
+    scored = [(u["score"] if u["detected"]
+               and u["pattern"] != "ADX/DMI Gate" else -1.0, u)
               for u in all_unified]
     best_unified = max(scored, key=lambda t: t[0])[1] if scored else None
     if best_unified is not None and not best_unified["detected"]:
@@ -163,6 +174,7 @@ __all__ = [
     "minervini_trend_template", "ttm_squeeze", "pocket_pivot",
     "vcp_contraction", "rs_new_high_mansfield", "shakeout_reclaim",
     "high_tight_flag", "first_pullback_10ema", "donchian_55_high",
+    "adx_dmi_gate",
     "_local_extrema", "_debug_log", "_sma", "_sma_safe", "_avg_vs_sma",
     "_u_shape_ratio", "_channel_stats", "compute_risk",
     "to_unified_dict", "candles_to_df", "df_to_candles",
