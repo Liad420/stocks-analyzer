@@ -37,7 +37,7 @@ from .geometric import (
 from .quantitative import (
     QUANT_DETECTORS, minervini_trend_template, ttm_squeeze, pocket_pivot,
     vcp_contraction, rs_new_high_mansfield, shakeout_reclaim,
-    high_tight_flag, first_pullback_10ema,
+    high_tight_flag, first_pullback_10ema, donchian_55_high,
 )
 
 DETECTORS = (detect_cup_and_handle, detect_double_bottom,
@@ -135,6 +135,16 @@ def scan_all_patterns(data, debug=False, benchmark=None):
             if u["pattern"] not in ("RS New High + Mansfield",):
                 u["score"] = round(max(0.0, u["score"] - 5.0), 1)
                 u["metrics"]["regime"] = "market-risk-off haircut"
+    don = by_name.get("Donchian 55 High")
+    if don and don.get("detected"):
+        for name in ("Cup & Handle", "Bull Flag", "High-Tight Flag",
+                     "First Pullback 10EMA", "Pocket Pivot"):
+            u = by_name.get(name)
+            if u and u.get("detected") and "confluence" not in u["metrics"]:
+                u["score"] = round(min(100.0, u["score"] + 15.0), 1)
+                u["metrics"]["confluence"] = "Donchian 55-high confirm +15"
+        if "confluence" not in don["metrics"]:
+            don["metrics"]["confluence"] = "Donchian 55-high donor"
     scored = [(u["score"] if u["detected"] else -1.0, u)
               for u in all_unified]
     best_unified = max(scored, key=lambda t: t[0])[1] if scored else None
@@ -152,7 +162,7 @@ __all__ = [
     "STRICT_PRESET", "LOOSE_PRESET",
     "minervini_trend_template", "ttm_squeeze", "pocket_pivot",
     "vcp_contraction", "rs_new_high_mansfield", "shakeout_reclaim",
-    "high_tight_flag", "first_pullback_10ema",
+    "high_tight_flag", "first_pullback_10ema", "donchian_55_high",
     "_local_extrema", "_debug_log", "_sma", "_sma_safe", "_avg_vs_sma",
     "_u_shape_ratio", "_channel_stats", "compute_risk",
     "to_unified_dict", "candles_to_df", "df_to_candles",

@@ -95,7 +95,7 @@
 ## Phase 15: Tier-2 Triggers [Milestone 3c, stepwise]
 - [x] Task 15.1: `high_tight_flag` — +40-80% in 15-25 bars on 2x vol, 3-5 bar flag < 10% deep.
 - [x] Task 15.2: `first_pullback_10ema` — 3-8 bars post-breakout, low touches 10EMA +/-1%, upper-half close on < SMA50 vol, holds pivot -3%.
-- [ ] Task 15.3: `donchian_55_high` — Close = max(Close, 55) + vol > 1.5x SMA50 + ATR% < 4%; confluence bonus +15.
+- [x] Task 15.3: `donchian_55_high` — Close = max(Close, 55) + vol > 1.5x SMA50 + ATR% < 4%; confluence bonus +15.
 - [ ] Task 15.4: `adx_dmi_gate` — ADX(14) > 20 and +DI > -DI as score multiplier (filter, not standalone alert).
 
 ## Phase 16: Integration, Unified Schema & Verification [Milestone 4]

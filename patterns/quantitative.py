@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 
 from .base_helpers import (
     PatternMatch, compute_risk, _sma_safe,
@@ -797,6 +798,89 @@ def first_pullback_10ema(data, debug=False):
                         anchors, [], metrics, risk)
 
 
+def donchian_55_high(data, debug=False):
+    """Donchian 55-day high + volume expansion (Phase 15.3).
+
+    FOUND: last close is the 55-bar high (touches count), volume >= 1.5x
+    SMA50, ATR% (14-bar Wilder) < 4%. DEVELOPING: close within 1% of the
+    55-bar high on >= 1.3x volume, ATR% < 5%. Pure systematic breakout
+    confirmation; also doubles as the +15 confluence donor (see
+    scan_all_patterns) when a Cup/Flag/Pullback fires on the same bar.
+    Stop = 55-bar low proxy = close - 2xATR; entry = last close.
+    """
+    df = _norm(data)
+    n = len(df)
+    base = PatternMatch("Donchian 55 High", "NO_PATTERN",
+                        "Not enough history (need 70 bars)", 2,
+                        {}, [], {"bars": n})
+    if n < 70:
+        return base
+    close = df["close"]
+    high = df["high"]
+    low = df["low"]
+    vol = df["volume"]
+    win = df.iloc[-55:]
+    chan_high = float(win["close"].max())
+    chan_low = float(win["low"].min())
+    last_close = float(close.iloc[-1])
+    last_vol = float(vol.iloc[-1])
+    vsma = vol.rolling(50, min_periods=50).mean()
+    vsma_now = float(vsma.iloc[-1]) if not bool(vsma.isna().iloc[-1]) else float(vol.tail(50).mean())
+    if vsma_now <= 0:
+        vsma_now = max(float(vol.tail(50).mean()), 1.0)
+    prev = df["close"].shift(1)
+    tr = pd.concat([(high - low).abs(), (high - prev).abs(),
+                    (low - prev).abs()], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1.0 / 14.0, adjust=False).mean()
+    atr_now = float(atr.iloc[-1])
+    atr_pct = atr_now / last_close if last_close > 0 else 1.0
+    volx = last_vol / vsma_now if vsma_now > 0 else 9.0
+    dist = (chan_high - last_close) / chan_high if chan_high > 0 else 1.0
+    new_high = last_close >= chan_high
+    new_dev = 0.0 <= dist <= 0.01
+    vol_ok = volx >= 1.5
+    vol_dev = volx >= 1.3
+    atr_ok = atr_pct < 0.04
+    atr_dev = atr_pct < 0.05
+    score = 0.0
+    score += 40.0 if new_high else (20.0 if new_dev else 0.0)
+    score += 30.0 if vol_ok else (15.0 if vol_dev else 0.0)
+    score += 30.0 if atr_ok else (15.0 if atr_dev else 0.0)
+    score = round(min(100.0, max(0.0, score)), 1)
+    metrics = {"donchian_high_55": round(chan_high, 2),
+               "donchian_low_55": round(chan_low, 2),
+               "dist_to_high_pct": round(dist * 100, 2),
+               "new_55d_high": bool(new_high),
+               "volume_x_sma50": round(volx, 2),
+               "atr14": round(atr_now, 2),
+               "atr_pct": round(atr_pct * 100, 2),
+               "close": round(last_close, 2),
+               "confidence_score": score, "bars": n}
+    if debug:
+        print(f"[DON55] high={chan_high:.2f} close={last_close:.2f} "
+              f"dist={dist:.2%} volx={volx:.2f} atr%={atr_pct:.2%} "
+              f"score={score}", flush=True)
+    ok = new_high and vol_ok and atr_ok
+    near = (new_high or new_dev) and (vol_ok or vol_dev) and (
+        atr_ok or atr_dev)
+    if not (ok or near):
+        return PatternMatch("Donchian 55 High", "NO_PATTERN",
+                            f"No 55d-high breakout (dist={dist:.2%}, "
+                            f"volx={volx:.2f}, atr%={atr_pct:.2%})",
+                            2, {}, [], metrics)
+    stop = last_close - 2.0 * atr_now
+    risk = compute_risk(last_close, stop, last_close - stop, last_close)
+    anchors = {"donchian_high": (n - 1, round(chan_high, 2))}
+    reason = (f"55d-high breakout on {volx:.1f}x volume, "
+              f"ATR {atr_pct:.1%}" if ok
+              else f"Near 55d high ({dist:.2%} away), vol {volx:.1f}x, "
+              f"ATR {atr_pct:.1%}")
+    return PatternMatch("Donchian 55 High",
+                        "FOUND" if ok else "DEVELOPING",
+                        reason, 2, anchors, [], metrics, risk)
+
+
 QUANT_DETECTORS = (minervini_trend_template, ttm_squeeze, pocket_pivot,
                    vcp_contraction, rs_new_high_mansfield,
-                   shakeout_reclaim, high_tight_flag, first_pullback_10ema)
+                   shakeout_reclaim, high_tight_flag, first_pullback_10ema,
+                   donchian_55_high)
