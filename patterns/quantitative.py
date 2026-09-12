@@ -457,5 +457,115 @@ def rs_new_high_mansfield(data, benchmark=None, debug=False):
                         {"pivot": (n - 1, round(cc, 2))}, [], metrics, risk)
 
 
+def shakeout_reclaim(data, debug=False):
+    """Wyckoff Spring / shakeout + reclaim (Phase 14.3).
+
+    Support = lowest low of the 20 bars strictly before each candidate bar
+    (rolling lookback, last 15 bars scanned); shakeout = a bar closes 1-5%
+    beneath that support on volume >= 1.3x SMA50. FOUND: price closes back
+    above support within 3 bars on reclaim volume >= 1.5x SMA50, with last
+    close above support. DEVELOPING: shakeout + partial recovery (last
+    close within 1.5% under support). Stop = shakeout low - 2%.
+    """
+    df = _norm(data)
+    n = len(df)
+    base = PatternMatch("Shakeout + Reclaim", "NO_PATTERN",
+                        "Not enough history (need 60 bars)", 2,
+                        {}, [], {"bars": n})
+    if n < 60:
+        return base
+    win = df.iloc[-40:].copy().reset_index(drop=True)
+    vol = df["volume"]
+    vsma = vol.rolling(50, min_periods=50).mean()
+    vsma_now = float(vsma.iloc[-1]) if not bool(vsma.isna().iloc[-1]) else float(vol.tail(50).mean())
+    if vsma_now <= 0:
+        vsma_now = max(float(vol.tail(50).mean()), 1.0)
+    shake_idx = None
+    shake_low = shake_close = shake_vol = shake_depth = None
+    sup_low = sup_pos = None
+    for k in range(n - 15, n):
+        prior = df.iloc[max(0, k - 20):k]
+        if len(prior) < 10:
+            continue
+        sup = float(prior["low"].min())
+        c = float(df["close"].iloc[k])
+        lo = float(df["low"].iloc[k])
+        v = float(df["volume"].iloc[k])
+        depth = (sup - c) / sup if sup > 0 else 0.0
+        exp = v / vsma_now
+        if 0.01 <= depth <= 0.05 and exp >= 1.3:
+            shake_idx = k
+            shake_low, shake_close, shake_vol = lo, c, v
+            shake_depth = depth
+            sup_low = sup
+            sup_pos = int(df.iloc[max(0, k - 20):k]["low"].idxmin())
+    cc = float(df["close"].iloc[-1])
+    metrics = {"support_low": round(sup_low, 2) if sup_low else None,
+               "vsma50": round(vsma_now, 0),
+               "shakeout_idx": shake_idx,
+               "shakeout_low": round(shake_low, 2) if shake_low else None,
+               "shakeout_close": round(shake_close, 2) if shake_close else None,
+               "shakeout_depth_pct": round(shake_depth * 100, 2) if shake_depth else None,
+               "shakeout_volx": round(shake_vol / vsma_now, 2) if shake_vol else None,
+               "close": round(cc, 2), "bars": n}
+    if debug:
+        print(f"[Shakeout] sup={sup_low:.2f} shake={shake_idx} "
+              f"depth={metrics['shakeout_depth_pct']} volx={metrics['shakeout_volx']} "
+              f"close={cc:.2f}", flush=True)
+    if shake_idx is None:
+        metrics["confidence_score"] = 0.0
+        return PatternMatch("Shakeout + Reclaim", "NO_PATTERN",
+                            "No 1-5% support undercut on expansion", 2,
+                            {}, [], metrics)
+    after = df.iloc[shake_idx + 1:]
+    rec_idx = rec_close = rec_vol = None
+    for k in range(min(3, len(after))):
+        c = float(after["close"].iloc[k])
+        if c > sup_low:
+            rec_idx = shake_idx + 1 + k
+            rec_close = c
+            rec_vol = float(after["volume"].iloc[k])
+            break
+    rec_volx = rec_vol / vsma_now if rec_vol else None
+    metrics.update({"reclaim_idx": rec_idx,
+                    "reclaim_close": round(rec_close, 2) if rec_close else None,
+                    "reclaim_volx": round(rec_volx, 2) if rec_volx else None})
+    score = 0.0
+    score += 30.0
+    score += 15.0 if 0.01 <= (shake_depth or 0) <= 0.03 else 8.0
+    score += 10.0 if (shake_vol or 0) / vsma_now >= 1.5 else 5.0
+    if rec_idx is not None:
+        score += 25.0
+        score += 10.0 if (rec_volx or 0) >= 1.5 else 4.0
+        score += 10.0 if cc > sup_low else 0.0
+    else:
+        gap = (sup_low - cc) / sup_low if sup_low > 0 else 1.0
+        score += 15.0 if gap <= 0.015 else 5.0
+    score = round(min(100.0, max(0.0, score)), 1)
+    metrics["confidence_score"] = score
+    entry = rec_close if rec_close else cc
+    stop = (shake_low or cc) * 0.98
+    risk = compute_risk(entry, stop, entry - stop, entry)
+    anchors = {"support": (sup_pos, round(sup_low, 2)),
+               "shakeout": (shake_idx, round(shake_low, 2))}
+    if rec_idx is not None:
+        anchors["reclaim"] = (rec_idx, round(rec_close, 2))
+    if rec_idx is not None and cc > sup_low:
+        return PatternMatch("Shakeout + Reclaim", "FOUND",
+                            f"Wyckoff spring: undercut {shake_depth:.1%} "
+                            f"reclaimed in {(rec_idx - shake_idx)} bars "
+                            f"on {rec_volx:.1f}x vol", 2,
+                            anchors, [], metrics, risk)
+    if cc >= sup_low * 0.985:
+        return PatternMatch("Shakeout + Reclaim", "DEVELOPING",
+                            "Shakeout printed, recovery underway "
+                            "(close within 1.5% of support)", 2,
+                            anchors, [], metrics, risk)
+    return PatternMatch("Shakeout + Reclaim", "NO_PATTERN",
+                        "Shakeout without reclaim (still below support)", 2,
+                        {}, [], metrics)
+
+
 QUANT_DETECTORS = (minervini_trend_template, ttm_squeeze, pocket_pivot,
-                   vcp_contraction, rs_new_high_mansfield)
+                   vcp_contraction, rs_new_high_mansfield,
+                   shakeout_reclaim)
