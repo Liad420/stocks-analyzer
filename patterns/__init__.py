@@ -1,0 +1,128 @@
+"""patterns package - modular split of the patterns.py monolith (Phase 11)."""
+from __future__ import annotations
+
+from .base_helpers import (
+    PatternMatch, STATUS_RANK,
+    EXTREMA_ORDER, EXTREMA_PROMINENCE_PCT,
+    PRIOR_TREND_LOOKBACK, PRIOR_TREND_MIN_GAIN,
+    CUP_MIN_DEPTH, CUP_MAX_DEPTH, CUP_MAX_DEPTH_VOLATILE, CUP_U_SHAPE_MIN,
+    LIP_SYMMETRY_TOL, CUP_MIN_SPAN, CUP_MAX_SPAN, RECOVERY_MIN_SPAN,
+    HANDLE_WINDOW, HANDLE_MIN_DROP, HANDLE_MAX_DROP, HANDLE_MIN_LEN,
+    HANDLE_MAX_LEN, HANDLE_MAX_CUP_FRACTION, HANDLE_SHOULDER, HANDLE_RECENCY,
+    HANDLE_VOL_SMA_PERIOD, HANDLE_VOL_MAX_RATIO, HANDLE_VOL_DEV_RATIO,
+    VOL_HANDLE_MAX_RATIO, VOL_DEVELOPING_RATIO,
+    DB_WINDOW, DB_MIN_DEPTH, DB_MAX_DEPTH, DB_BOTTOM_TOL, DB_MIN_GAP,
+    DB_MID_RALLY_MIN, DB_RECOVERY_MIN, DB_RECENCY,
+    AT_WINDOW, AT_TOUCH_TOL, AT_MIN_TOUCHES, AT_LOW_RISE_MIN,
+    AT_NEAR_RESISTANCE, AT_MID_RANGE,
+    POLE_MIN_GAIN, POLE_MIN_SPAN, POLE_MAX_SPAN, POLE_RECENCY,
+    POLE_VOL_SMA_FAST, POLE_VOL_SMA_SLOW, POLE_VOL_MIN_RATIO,
+    FLAG_MIN_LEN, FLAG_MAX_LEN, FLAG_RETRACE_FOUND, FLAG_RETRACE_DEV,
+    FLAG_MIN_RETRACE, FLAG_MAX_RETRACE, FLAG_MAX_WIDTH, FLAG_MAX_WIDTH_DEV,
+    FLAG_SLOPE_MAX, FLAG_SLOPE_MIN, FLAG_MIN_R2,
+    VOL_FLAG_MAX_RATIO, VOL_FLAG_DEV_RATIO, FLAG_DRY_MAX_RATIO,
+    FB_MIN_LEN, FB_MAX_LEN, FB_MAX_DEPTH, FB_MIN_DEPTH, FB_PRIOR_TREND,
+    FB_PRIOR_LOOKBACK, FB_NEAR_HIGH, FB_NEAR_HIGH_DEV,
+    STOP_BUFFER_PCT, MEASURED_MOVE_MULT, RR_TARGET, MIN_RR,
+    _local_extrema, _debug_log, _sma, _sma_safe, _avg_vs_sma,
+    _u_shape_ratio, _channel_stats, compute_risk,
+    to_unified_dict, candles_to_df, df_to_candles,
+)
+from .geometric import (
+    detect_cup_and_handle, detect_double_bottom,
+    detect_ascending_triangle, detect_bull_flag, detect_flat_base,
+    cup_and_handle_strict, cup_and_handle_loose,
+    STRICT_PRESET, LOOSE_PRESET,
+)
+from .quantitative import (
+    QUANT_DETECTORS, minervini_trend_template, ttm_squeeze, pocket_pivot,
+)
+
+DETECTORS = (detect_cup_and_handle, detect_double_bottom,
+             detect_ascending_triangle, detect_bull_flag, detect_flat_base)
+
+
+def evaluate_all(candles, debug=False):
+    """Run every geometric detector; return (best_match, all_results)."""
+    if not candles:
+        return None, []
+    results = []
+    for fn in DETECTORS:
+        if fn in (detect_cup_and_handle, detect_bull_flag):
+            m = fn(candles, debug=debug)
+        else:
+            m = fn(candles)
+        if m is not None:
+            results.append(m)
+    if not results:
+        return None, []
+    return max(results, key=lambda m: m.rank), results
+
+
+def scan_all_patterns(data, debug=False):
+    """Unified entry: accept DataFrame or candles list.
+
+    Returns (best_unified, all_unified, legacy_matches); unified dicts
+    follow {pattern, detected, grade, score, pivot_price, stop_loss,
+    metrics}. Geometric grade is Strict for Cup & Handle / Bull Flag,
+    Loose for the other three layouts, Quantitative for math setups.
+    Confluence: Minervini+VCP/Pocket >= 90 (A+), TTM fire+Pocket >= 85.
+    """
+    if data is None:
+        return None, [], []
+    candles = df_to_candles(data) if hasattr(data, "iloc") else list(data)
+    _best, results = evaluate_all(candles, debug=debug)
+    strict_names = {"Cup & Handle", "Bull Flag"}
+    all_unified = [
+        to_unified_dict(m, "Strict" if m.name in strict_names else "Loose")
+        for m in results
+    ]
+    quant_results = [fn(candles, debug=debug) for fn in QUANT_DETECTORS]
+    results = list(results) + quant_results
+    for m in quant_results:
+        risk = m.risk or {}
+        all_unified.append({
+            "pattern": m.name,
+            "detected": m.status in ("FOUND", "DEVELOPING"),
+            "grade": "Quantitative",
+            "score": float(m.metrics.get("confidence_score", 0.0)),
+            "pivot_price": risk.get("entry"),
+            "stop_loss": risk.get("stop_loss"),
+            "metrics": dict(m.metrics),
+        })
+    by_name = {u["pattern"]: u for u in all_unified}
+    mini = by_name.get("Minervini Trend Template")
+    pocket = by_name.get("Pocket Pivot")
+    ttm = by_name.get("TTM Squeeze")
+    if (mini and pocket and mini.get("detected")
+            and pocket.get("detected")):
+        for u in all_unified:
+            if u["pattern"] in ("Minervini Trend Template", "Pocket Pivot"):
+                u["score"] = round(min(100.0, u["score"] + 10.0), 1)
+                u["metrics"]["confluence"] = "Minervini+Pocket A+"
+    if (ttm and pocket and ttm["metrics"].get("firing")
+            and pocket.get("detected")):
+        for u in all_unified:
+            if u["pattern"] in ("TTM Squeeze", "Pocket Pivot"):
+                u["score"] = round(min(100.0, u["score"] + 8.0), 1)
+                u["metrics"]["confluence"] = "TTM fire+Pocket"
+    scored = [(u["score"] if u["detected"] else -1.0, u)
+              for u in all_unified]
+    best_unified = max(scored, key=lambda t: t[0])[1] if scored else None
+    if best_unified is not None and not best_unified["detected"]:
+        best_unified = None
+    return best_unified, all_unified, results
+
+
+__all__ = [
+    "PatternMatch", "STATUS_RANK", "DETECTORS", "QUANT_DETECTORS",
+    "evaluate_all", "scan_all_patterns",
+    "detect_cup_and_handle", "detect_double_bottom",
+    "detect_ascending_triangle", "detect_bull_flag", "detect_flat_base",
+    "cup_and_handle_strict", "cup_and_handle_loose",
+    "STRICT_PRESET", "LOOSE_PRESET",
+    "minervini_trend_template", "ttm_squeeze", "pocket_pivot",
+    "_local_extrema", "_debug_log", "_sma", "_sma_safe", "_avg_vs_sma",
+    "_u_shape_ratio", "_channel_stats", "compute_risk",
+    "to_unified_dict", "candles_to_df", "df_to_candles",
+]
