@@ -36,7 +36,7 @@ from .geometric import (
 )
 from .quantitative import (
     QUANT_DETECTORS, minervini_trend_template, ttm_squeeze, pocket_pivot,
-    vcp_contraction,
+    vcp_contraction, rs_new_high_mansfield,
 )
 
 DETECTORS = (detect_cup_and_handle, detect_double_bottom,
@@ -60,14 +60,16 @@ def evaluate_all(candles, debug=False):
     return max(results, key=lambda m: m.rank), results
 
 
-def scan_all_patterns(data, debug=False):
+def scan_all_patterns(data, debug=False, benchmark=None):
     """Unified entry: accept DataFrame or candles list.
 
     Returns (best_unified, all_unified, legacy_matches); unified dicts
     follow {pattern, detected, grade, score, pivot_price, stop_loss,
     metrics}. Geometric grade is Strict for Cup & Handle / Bull Flag,
     Loose for the other three layouts, Quantitative for math setups.
-    Confluence: Minervini+VCP/Pocket >= 90 (A+), TTM fire+Pocket >= 85.
+    Confluence: Minervini+VCP/Pocket >= 90 (A+), TTM fire+Pocket >= 85,
+    RS+Minervini double confirmation bonus. Pass benchmark= (candles /
+    DataFrame, e.g. SPY) to enable the market-regime gate in RS.
     """
     if data is None:
         return None, [], []
@@ -78,7 +80,12 @@ def scan_all_patterns(data, debug=False):
         to_unified_dict(m, "Strict" if m.name in strict_names else "Loose")
         for m in results
     ]
-    quant_results = [fn(candles, debug=debug) for fn in QUANT_DETECTORS]
+    quant_results = [
+        (fn(candles, benchmark, debug=debug)
+         if fn.__name__ == "rs_new_high_mansfield"
+         else fn(candles, debug=debug))
+        for fn in QUANT_DETECTORS
+    ]
     results = list(results) + quant_results
     for m in quant_results:
         risk = m.risk or {}
@@ -96,6 +103,7 @@ def scan_all_patterns(data, debug=False):
     pocket = by_name.get("Pocket Pivot")
     ttm = by_name.get("TTM Squeeze")
     vcp = by_name.get("VCP Contraction")
+    rsm = by_name.get("RS New High + Mansfield")
     if (mini and pocket and vcp and mini.get("detected")
             and pocket.get("detected") and vcp.get("detected")):
         for u in all_unified:
@@ -115,6 +123,17 @@ def scan_all_patterns(data, debug=False):
             if u["pattern"] in ("TTM Squeeze", "Pocket Pivot"):
                 u["score"] = round(min(100.0, u["score"] + 8.0), 1)
                 u["metrics"]["confluence"] = "TTM fire+Pocket"
+    if (rsm and mini and rsm.get("detected") and mini.get("detected")):
+        for u in all_unified:
+            if u["pattern"] in ("RS New High + Mansfield",
+                                "Minervini Trend Template"):
+                u["score"] = round(min(100.0, u["score"] + 8.0), 1)
+                u["metrics"]["confluence"] = "RS+Minervini leaders"
+    if rsm and rsm.get("detected") and rsm["metrics"].get("market_risk_on") is False:
+        for u in all_unified:
+            if u["pattern"] not in ("RS New High + Mansfield",):
+                u["score"] = round(max(0.0, u["score"] - 5.0), 1)
+                u["metrics"]["regime"] = "market-risk-off haircut"
     scored = [(u["score"] if u["detected"] else -1.0, u)
               for u in all_unified]
     best_unified = max(scored, key=lambda t: t[0])[1] if scored else None
@@ -131,7 +150,7 @@ __all__ = [
     "cup_and_handle_strict", "cup_and_handle_loose",
     "STRICT_PRESET", "LOOSE_PRESET",
     "minervini_trend_template", "ttm_squeeze", "pocket_pivot",
-    "vcp_contraction",
+    "vcp_contraction", "rs_new_high_mansfield",
     "_local_extrema", "_debug_log", "_sma", "_sma_safe", "_avg_vs_sma",
     "_u_shape_ratio", "_channel_stats", "compute_risk",
     "to_unified_dict", "candles_to_df", "df_to_candles",

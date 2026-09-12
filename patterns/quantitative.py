@@ -344,5 +344,118 @@ def vcp_contraction(data, debug=False):
                         {"pivot": (i, round(cc, 2))}, [], metrics, risk)
 
 
+def rs_new_high_mansfield(data, benchmark=None, debug=False):
+    """RS New High + Mansfield + market regime gate (Phase 14.2).
+
+    RS = target Close / benchmark Close (positional tail alignment; both
+    series assumed daily, same calendar — documented approximation so the
+    scanner needs no date-index join). Mansfield = RS / SMA200(RS) - 1.
+    FOUND: Mansfield > 0, RS rank >= 80th pct of 252d, RS rising 20d,
+    and benchmark > SMA200 when a benchmark is supplied. Without a
+    benchmark the detector runs in self-only mode (rank + Mansfield)
+    with market_risk_on=None.
+    """
+    df = _norm(data)
+    n = len(df)
+    base = PatternMatch("RS New High + Mansfield", "NO_PATTERN",
+                        "Not enough history (need 260 bars)", 2,
+                        {}, [], {"bars": n})
+    if n < 260:
+        return base
+    tclose = df["close"]
+    cc = float(tclose.iloc[-1])
+    rs = tclose.copy()
+    bench_mode = "self-only"
+    blast = b200 = None
+    market_on = None
+    bench_n = 0
+    if benchmark is not None:
+        bdf = _as_df(benchmark)
+        if "close" in bdf.columns and len(bdf) >= 210:
+            bdf = bdf.copy()
+            bdf["close"] = bdf["close"].astype(float)
+            m = min(n, len(bdf))
+            t_tail = tclose.iloc[-m:].reset_index(drop=True)
+            b_tail = bdf["close"].iloc[-m:].reset_index(drop=True)
+            b_tail = b_tail.replace(0.0, np.nan).ffill()
+            rs = (t_tail / b_tail)
+            rs.index = df.index[-m:]
+            bench_mode = "aligned"
+            bench_n = m
+            bsma200 = b_tail.rolling(200, min_periods=200).mean()
+            if not bool(bsma200.isna().iloc[-1]):
+                blast = float(b_tail.iloc[-1])
+                b200 = float(bsma200.iloc[-1])
+                market_on = blast > b200
+    rs_last = float(rs.iloc[-1])
+    rs_sma = rs.rolling(200, min_periods=200).mean()
+    if bool(rs_sma.isna().iloc[-1]):
+        return base
+    rs_sma_last = float(rs_sma.iloc[-1])
+    mansfield = rs_last / rs_sma_last - 1.0 if rs_sma_last > 0 else -1.0
+    window = rs.iloc[-252:]
+    wmax = float(window.max())
+    rank = float((window <= rs_last).mean()) * 100.0
+    new_high = bool(rank >= 99.0 or (wmax > 0 and rs_last >= wmax * 0.999))
+    rs_prev = float(rs.iloc[-21])
+    rs_up = bool(rs_last > rs_prev)
+    rs_trend_pct = (rs_last / rs_prev - 1.0) * 100.0 if rs_prev > 0 else 0.0
+    mans_ok = bool(mansfield > 0.0)
+    rank_ok = bool(rank >= 80.0)
+    checks = [mans_ok, rank_ok, rs_up]
+    if market_on is not None:
+        checks.append(bool(market_on))
+    score = 0.0
+    score += 30.0 if mans_ok else (10.0 if mansfield > -0.02 else 0.0)
+    score += 30.0 * max(0.0, min(1.0, rank / 80.0))
+    score += 15.0 if rs_up else 0.0
+    score += 10.0 if new_high else 0.0
+    score += (15.0 if market_on else 0.0) if market_on is not None else 7.0
+    score = round(min(100.0, max(0.0, score)), 1)
+    metrics = {"rs_last": round(rs_last, 4),
+               "rs_sma200": round(rs_sma_last, 4),
+               "mansfield_pct": round(mansfield * 100, 2),
+               "mansfield_positive": mans_ok,
+               "rs_rank_252": round(rank, 1),
+               "rs_new_high": new_high,
+               "rs_rising_20d": rs_up,
+               "rs_trend_20d_pct": round(float(rs_trend_pct), 2),
+               "benchmark_mode": bench_mode,
+               "bench_bars": bench_n,
+               "bench_close": round(blast, 2) if blast else None,
+               "bench_sma200": round(b200, 2) if b200 else None,
+               "market_risk_on": market_on,
+               "close": round(cc, 2),
+               "confidence_score": score, "bars": n}
+    if debug:
+        print(f"[RS+Mansfield] mans={mansfield:.2%} rank={rank:.0f} "
+              f"new_high={new_high} rs_up={rs_up} market={market_on} "
+              f"mode={bench_mode} score={score}", flush=True)
+    ok = all(checks)
+    near = sum(checks) >= len(checks) - 1 and mans_ok
+    if ok:
+        status = "FOUND"
+        reason = ("RS leadership: Mansfield > 0, 52w rank "
+                  f"{rank:.0f}, rising RS"
+                  + (" + market risk-on" if market_on else ""))
+    elif near:
+        status = "DEVELOPING"
+        reason = (f"RS building: {sum(checks)}/{len(checks)} gates "
+                  f"(mans={mans_ok} rank={rank_ok} rs_up={rs_up} "
+                  f"market={market_on})")
+    else:
+        return PatternMatch("RS New High + Mansfield", "NO_PATTERN",
+                            f"No RS leadership (mans={mans_ok} "
+                            f"rank={rank:.0f} market={market_on})", 2,
+                            {}, [], metrics)
+    s50 = tclose.rolling(50, min_periods=50).mean()
+    s50_last = float(s50.iloc[-1]) if not bool(s50.isna().iloc[-1]) else cc
+    support = s50_last if s50_last < cc else cc * 0.95
+    hi = float(tclose.iloc[-252:].max())
+    risk = compute_risk(cc, support, cc - support, hi)
+    return PatternMatch("RS New High + Mansfield", status, reason, 2,
+                        {"pivot": (n - 1, round(cc, 2))}, [], metrics, risk)
+
+
 QUANT_DETECTORS = (minervini_trend_template, ttm_squeeze, pocket_pivot,
-                   vcp_contraction)
+                   vcp_contraction, rs_new_high_mansfield)
