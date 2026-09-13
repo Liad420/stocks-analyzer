@@ -168,7 +168,7 @@ with the PC off (Phases 21.4 + 24).
   detected=True correctly not picked as best), zero import errors,
   `import gui` OK; flag=true -> AAPL Flat Base FOUND + NVDA Double Bottom
   DEVELOPING through the same call site, charts + DB logging intact.)
-- [ ] Task 19.3: `scanner_query.py` — full-US-universe TradingView Scanner
+- [x] Task 19.3: `scanner_query.py` — full-US-universe TradingView Scanner
   query through the MCP boundary (tradingview-screener lib as fallback):
   columns close, marketcap, volume + 50d avg vol, SMA50/150/200, ADX, +DI/-DI,
   52w high/low, earnings date. Env: SCREENER_MIN_PRICE=15,
@@ -177,7 +177,18 @@ with the PC off (Phases 21.4 + 24).
   silent-empty); screener outage -> reuse stale watchlist_latest.json + Telegram
   banner; earnings column missing -> Stage-2 fallback (skip exclusion, warn).
   Verify: standalone run prints row count + min/max per filter, every row
-  satisfies the 3 hard gates, < 60s, identical counts across 2 runs.
+  satisfies the 3 hard gates, < 60s, identical counts across 2 runs. (Done
+  2026-09-13: lib-direct query (MCP stock_screener exposes no arbitrary
+  columns; same pattern as watchlists.py). Probed columns: ADX+DI/ADX-DI =
+  +DI/-DI; NO 50d avg-vol column exists (average_volume_50d_calc all-null) ->
+  average_volume_60d_calc pre-filter proxy, exact 50d recomputed in Stage 2;
+  earnings_date all-null on america -> warn + carry None (fallback verified
+  live). Fail-loudly on 0 rows / missing / all-null columns; stale-watchlist
+  reader for the outage path. Verified: python scanner_query.py -> 0.7s/0.2s,
+  gates hold on every row (asserted), 1126 rows identical across 2 runs,
+  top-5 by mcap NVDA/AAPL/GOOGL/GOOG/MSFT; caps exercised via env overrides
+  (UNIVERSE_CAP=100 -> capped=True, MAX_STAGE2=50); gotcha found+fixed: never
+  select 'ticker' — the lib auto-prepends it (duplicate column).)
 - [ ] Task 19.4: `history_service.py` — batch daily OHLCV (>= 260 bars) for
   Stage-1 survivors + SPY via the existing MCP `fetch_histories_sync` path,
   concurrent (MAX_CONCURRENT=6), in-process SPY cache. Edges: < 260 bars (recent
