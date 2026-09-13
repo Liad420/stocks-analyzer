@@ -45,8 +45,9 @@ Watchlists:
               HTF/Donchian/Pullback pole/flag geometry verified locally.
 
 Usage:
-    from watchlists import get_watchlist
+    from watchlists import get_watchlist, SCREENER_PATTERNS
     tickers = get_watchlist("pullback")
+    SCREENER_PATTERNS["spring"]   # -> "Shakeout Reclaim" (focus pattern)
 
     python watchlists.py pullback [limit]   # CLI: print the list
 """
@@ -232,31 +233,46 @@ _POST_FILTERS = {
     # Volume expansion on top of the trending power pre-filter.
     "power": (
         ["volume", "average_volume_10d_calc"],
-        lambda df: (
-            df["volume"] > df["average_volume_10d_calc"]
-        ),
+        lambda df: df["volume"] > df["average_volume_10d_calc"],
     ),
     # Within ~50% under the 52-week high (near-high Stage-2 leaders).
     "stage2": (
         ["close", "price_52_week_high"],
-        lambda df: (
-            df["close"] > df["price_52_week_high"] * 0.5
-        ),
+        lambda df: df["close"] > df["price_52_week_high"] * 0.5,
     ),
     # Within ~15% of the 52-week high (tight dry contraction at highs).
     "vcp": (
         ["close", "price_52_week_high"],
-        lambda df: (
-            df["close"] > df["price_52_week_high"] * 0.85
-        ),
+        lambda df: df["close"] > df["price_52_week_high"] * 0.85,
     ),
     # Within ~15% of the 52-week high (leaders at highs).
     "leaders": (
         ["close", "price_52_week_high"],
-        lambda df: (
-            df["close"] > df["price_52_week_high"] * 0.85
-        ),
+        lambda df: df["close"] > df["price_52_week_high"] * 0.85,
     ),
+}
+
+
+# Screener -> focus-pattern map (Phase 18, Task 18.1). Each feed names the
+# ONE detector it was built for. The scan itself still runs ALL detectors on
+# every ticker — the feeder screener only shapes the candidate universe.
+# The Telegram /scan reply (and any consumer) shows the focus hit first when
+# FOUND/DEVELOPING, then every other hit ranked by score. Per-feed
+# single-pattern scanning (focus-only) is intentionally NOT the default: a
+# spring-screened ticker printing a textbook Bull Flag is signal, not noise.
+# Generic lists (main/pullback/highvol) have no focus pattern (None).
+SCREENER_PATTERNS: dict[str, str | tuple[str, ...] | None] = {
+    "main": None,
+    "pullback": None,
+    "highvol": None,
+    "stage2": "Minervini Trend Template",
+    "squeeze": "TTM Squeeze",
+    "pocket": "Pocket Pivot",
+    "vcp": "VCP Contraction",
+    "leaders": "RS New High + Mansfield",
+    "spring": "Shakeout Reclaim",
+    "power": ("High-Tight Flag", "Donchian 55 High",
+              "First Pullback 10EMA"),
 }
 
 
@@ -290,6 +306,17 @@ def get_watchlist(name: str, limit: int = 40) -> list[str]:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in ("--list", "list"):
+        for name in WATCHLISTS:
+            focus = SCREENER_PATTERNS.get(name)
+            if focus is None:
+                label = "all patterns"
+            elif isinstance(focus, tuple):
+                label = "focus: " + ", ".join(focus) + " (+ all others)"
+            else:
+                label = f"focus: {focus} (+ all others)"
+            print(f"{name:<10} {label}")
+        raise SystemExit(0)
     name = sys.argv[1] if len(sys.argv) > 1 else "pullback"
     limit = int(sys.argv[2]) if len(sys.argv) > 2 else 40
     result = get_watchlist(name, limit)

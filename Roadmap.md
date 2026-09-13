@@ -118,4 +118,19 @@ in `watchlists.WATCHLISTS` + GUI tab + `--watchlist` flag for free (registry-dri
 - [x] Task 17.7: `power` (High-Tight/Donchian/Pullback feed) — Perf.1M > 20 + above SMA50 + ADX > 20 + Recommend.All > 0 server-side + local vol expansion post-filter (verified live: 15 trending runners).
 - [x] Task 17.8: Wire feeds into `main.py`/`gui.py` (registry-driven: `TAB_TITLES` extended — tabs auto-appear; `main.py --watchlist` + `bulk_scanner.py` universe work via `get_watchlist` unchanged) + docs table in `watchlists.py` header.
 
+## Phase 18: Screener Labels + Telegram /scan (Focus-First, All-Pattern) [Milestone 6]
+Design decision (answers "every pattern in every screener?"): YES — every
+scan runs ALL detectors on every ticker. The feeder screener only shapes the
+candidate universe; the reply ranks the focus hit first, then all other hits
+by score. Rationale: a spring-screened ticker printing a textbook Bull Flag
+is signal, not noise — focus-only scanning would hide it (false negative).
+Cost is nil (all 15 detectors already run in one scan_all_patterns call).
+- [x] Task 18.1: `SCREENER_PATTERNS` map in `watchlists.py` (screener -> focus
+  pattern; `power` -> 3-tuple; generic lists -> None) + `watchlists.py --list`
+  label table + docstring design note.
+- [x] Task 18.2: Telegram `/scan <watchlist>` (bare = main) — resolves the
+  screener, scans every ticker with scan_all_patterns, upserts every hit,
+  replies focus-first digest (20 rows + counts + /list pointer); offline
+  self-tests via `_SCAN_JOB`/`get_watchlist` stubs; HELP + header updated.
+
 
