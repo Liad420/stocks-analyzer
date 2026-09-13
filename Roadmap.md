@@ -109,13 +109,13 @@ Pre-filter the universe at TradingView (zero new deps — same `tradingview-scre
 library as `watchlists.py`) so each quant setup scans candidates already shaped
 for it, instead of the generic top-100. One screener per step; each = named entry
 in `watchlists.WATCHLISTS` + GUI tab + `--watchlist` flag for free (registry-driven).
-- [ ] Task 17.1: `stage2` (Minervini feed) — Close > SMA50/150/200 + SMA50 > SMA150 > SMA200 + 10d vol > 500K + new 52w high-ish (within ~25%).
-- [ ] Task 17.2: `squeeze` (TTM feed) — Bollinger-width percentile narrowest (BB width / SMA20 small) + ATR% < 4% + volume drying (today < 10d avg) — compression first, fire confirmed locally.
-- [ ] Task 17.3: `pocket` (Pocket Pivot feed) — up-day (Close > Open) + volume > 1.5x 10d avg + Close in upper half of range + near 10/50 EMA support (within ~3%).
-- [ ] Task 17.4: `vcp` (VCP feed) — price range 6-8% + ATR declining (ATR < ATR[20 bars ago]) + volume drying + near 52w high (within ~15%).
-- [ ] Task 17.5: `leaders` (RS feed) — 1M/3M/6M outperformance positive + vol > 1M + near 52w high (within ~10%).
-- [ ] Task 17.6: `spring` (Shakeout feed) — Close within ~2% above 20-bar low (reclaimed) or still 1-3% under it (forming) + volume expansion > 1.3x 10d avg.
-- [ ] Task 17.7: `power` (High-Tight/Donchian/Pullback feed) — 1M gain +25-40%, 3M gain +40-80% + volume expansion + Close at/near 55-90d high.
-- [ ] Task 17.8: Wire feeds into `main.py`/`gui.py` (already registry-driven: `WATCHLISTS` + `TAB_TITLES` — add names only) + `bulk_scanner.py` universe option + docs table in `watchlists.py` header.
+- [x] Task 17.1: `stage2` (Minervini feed) — Close > SMA50/150/200 + stacked + 10d vol > 500K + within ~50% under 52w high (local post-filter; verified live: NVDA/AAPL/AMZN/MU/JPM…).
+- [x] Task 17.2: `squeeze` (TTM feed) — ADX < 25 server-side + local post-filter ATR% < 4% + BB-width/close < 15% + vol drying (verified live: 15 compression names).
+- [x] Task 17.3: `pocket` (Pocket Pivot feed) — up-day + close > SMA50 + Perf.W > 3% server-side + local post-filter vol > 1.5x 10d avg (verified live: ACVA/HPQ/VG/SBET…).
+- [x] Task 17.4: `vcp` (VCP feed) — Volatility.W < 8 + contracting (W < M) + vol drying + large-cap server-side + local post-filter within ~15% of 52w high (verified live: 15 names incl. V/MA/KO).
+- [x] Task 17.5: `leaders` (RS feed) — 1M/3M/6M Perf > 0 + vol filters server-side + local post-filter within ~15% of 52w high (verified live: DELL/AMD/HPE…).
+- [x] Task 17.6: `spring` (Shakeout feed) — up-day + above SMA200 server-side + local post-filter within ~5% above 1M low + vol > 1.3x (verified live: KHC/CCC/VTRS — rare by design).
+- [x] Task 17.7: `power` (High-Tight/Donchian/Pullback feed) — Perf.1M > 20 + above SMA50 + ADX > 20 + Recommend.All > 0 server-side + local vol expansion post-filter (verified live: 15 trending runners).
+- [x] Task 17.8: Wire feeds into `main.py`/`gui.py` (registry-driven: `TAB_TITLES` extended — tabs auto-appear; `main.py --watchlist` + `bulk_scanner.py` universe work via `get_watchlist` unchanged) + docs table in `watchlists.py` header.
 
 

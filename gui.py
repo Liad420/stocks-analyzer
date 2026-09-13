@@ -41,7 +41,10 @@ from watchlists import WATCHLISTS, get_watchlist
 log = logging.getLogger("gui")
 
 TAB_TITLES = {"main": "Main", "pullback": "Pullback (strict)",
-              "highvol": "High Vol"}
+              "highvol": "High Vol",
+              "stage2": "Stage 2", "squeeze": "Squeeze", "pocket": "Pocket",
+              "vcp": "VCP", "leaders": "Leaders", "spring": "Spring",
+              "power": "Power"}
 
 _LOG_Q: "queue.Queue[str]" = queue.Queue()
 
