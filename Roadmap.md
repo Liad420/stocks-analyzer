@@ -89,7 +89,7 @@
 ## Phase 14: Tier-1 Additions — Contraction / RS / Reclaim [Milestone 3b, stepwise]
 - [x] Task 14.1: `vcp_contraction` (Minervini) — 2-4 contractions over 30-60 bars, ATR(10)/range shrinks > 20% per leg, price range < 6%, volume dries vs SMA50.
 - [x] Task 14.2: `rs_new_high_mansfield` + market regime gate — RS = Close/SPY, Mansfield = RS/SMA200(RS)-1 > 0, RS 52w rank >= 80, SPY > SMA200 => MARKET_RISK_ON.
-- [ ] Task 14.2b *(new)*: `scan benchmark=` passthrough + RS+Minervini confluence (+8) + risk-off haircut (-5).
+- [x] Task 14.2b: `scan benchmark=` passthrough + RS+Minervini confluence (+8) + risk-off haircut (-5). (Shipped with 14.2: verified in code — `scan_all_patterns(benchmark=)` routes to RS only; confluence/haircut blocks live in `patterns/__init__.py`.)
 - [x] Task 14.3: `shakeout_reclaim` (Wyckoff Spring) — 1-3% undercut of 20-bar low on expansion, reclaim within 3 bars + 1.5x SMA50 vol; stop = shakeout low -2%.
 
 ## Phase 15: Tier-2 Triggers [Milestone 3c, stepwise]
@@ -102,6 +102,20 @@
 - [x] Task 16.1: Unified dict for ALL detectors: `{pattern, detected, grade Strict|Loose|Quantitative, score 0-100, pivot_price, stop_loss, metrics}`.
 - [x] Task 16.2: `scan_all_patterns(df, debug)` accepts `list[dict]` + `pd.DataFrame`, returns `(best_unified, all_unified, legacy_matches)`; confluence `Minervini+VCP+Pocket >= 90 (A+)`, `TTM fire+Pocket >= 85`.
 - [x] Task 16.3: Regression — synthetic U-cup Strict FOUND / Loose FOUND, V-cup Strict REJECT / Loose DEVELOPING, flat NO_PATTERN, flag FOUND, Minervini/TTM/Pocket synthetic FOUND; `test_patterns.py` green.
-- [ ] Task 16.4: Live `python -m patterns --live AAPL` (252 bars) no crash, debug trail intact; update `bulk_scanner.py` docstring only.
+- [x] Task 16.4: Live `python -m patterns --live AAPL` (252 bars) no crash, debug trail intact; update `bulk_scanner.py` docstring only. (Verified 2026-09-13: live AAPL 251 bars — Flat Base FOUND, cup correctly NO_PATTERN at 5% depth, full geometric debug trail; `scan_all_patterns` → 15 unified dicts via `evaluate_all` + 10 quant detectors.)
+
+## Phase 17: Quant-Fit Screeners — Server-Side Candidate Feeds [Milestone 5, stepwise]
+Pre-filter the universe at TradingView (zero new deps — same `tradingview-screener`
+library as `watchlists.py`) so each quant setup scans candidates already shaped
+for it, instead of the generic top-100. One screener per step; each = named entry
+in `watchlists.WATCHLISTS` + GUI tab + `--watchlist` flag for free (registry-driven).
+- [ ] Task 17.1: `stage2` (Minervini feed) — Close > SMA50/150/200 + SMA50 > SMA150 > SMA200 + 10d vol > 500K + new 52w high-ish (within ~25%).
+- [ ] Task 17.2: `squeeze` (TTM feed) — Bollinger-width percentile narrowest (BB width / SMA20 small) + ATR% < 4% + volume drying (today < 10d avg) — compression first, fire confirmed locally.
+- [ ] Task 17.3: `pocket` (Pocket Pivot feed) — up-day (Close > Open) + volume > 1.5x 10d avg + Close in upper half of range + near 10/50 EMA support (within ~3%).
+- [ ] Task 17.4: `vcp` (VCP feed) — price range 6-8% + ATR declining (ATR < ATR[20 bars ago]) + volume drying + near 52w high (within ~15%).
+- [ ] Task 17.5: `leaders` (RS feed) — 1M/3M/6M outperformance positive + vol > 1M + near 52w high (within ~10%).
+- [ ] Task 17.6: `spring` (Shakeout feed) — Close within ~2% above 20-bar low (reclaimed) or still 1-3% under it (forming) + volume expansion > 1.3x 10d avg.
+- [ ] Task 17.7: `power` (High-Tight/Donchian/Pullback feed) — 1M gain +25-40%, 3M gain +40-80% + volume expansion + Close at/near 55-90d high.
+- [ ] Task 17.8: Wire feeds into `main.py`/`gui.py` (already registry-driven: `WATCHLISTS` + `TAB_TITLES` — add names only) + `bulk_scanner.py` universe option + docs table in `watchlists.py` header.
 
 
