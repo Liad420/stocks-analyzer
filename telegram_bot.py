@@ -45,7 +45,7 @@ from database import Database
 import bulk_scanner
 import charting
 import notifier
-from patterns import PatternMatch, evaluate_all, scan_all_patterns
+from patterns import PatternMatch, scan_all_patterns
 from watchlists import SCREENER_PATTERNS, WATCHLISTS, get_watchlist
 
 load_dotenv()
@@ -311,7 +311,13 @@ def graph_job(token: str, chat_id: str, tickers: list[str]) -> None:
             failed.append(f"{ticker} (no data)")
             continue
         try:
-            match, _all = evaluate_all(candles)
+            best, _unified, matches = scan_all_patterns(candles)
+            match = None
+            if best is not None:
+                match = next((m for m in matches
+                              if m.name == best["pattern"]), None)
+            if match is None:
+                match = _plain_match()
             if match is None:
                 match = _plain_match()
             png = charting.save_chart_png(ticker, candles, match)

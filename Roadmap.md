@@ -2,7 +2,7 @@
 
 *Instructions for Cline: Follow these phases sequentially. Mark tasks with `[x]` when completed and tested. Pause and ask the user for confirmation before starting a new Phase.*
 
-*Last updated after full code review (2026-09-01). Package status noted per phase — ask the user before installing anything new (per Rules.md).*
+*Last updated 2026-09-13 — Phases 19–24 appended (Two-Service Quant System, Milestones 7–12). Package status noted per phase — ask the user before installing anything new (per Rules.md).*
 
 ## Phase 1: Foundation & Safe State
 - [x] Task 1.1: Create/verify `.gitignore` (ensure `.env`, `*.db`, `__pycache__/`, `charts/` are ignored). ✅ Done & committed with the roadmap initialization.
@@ -134,3 +134,242 @@ Cost is nil (all 15 detectors already run in one scan_all_patterns call).
   self-tests via `_SCAN_JOB`/`get_watchlist` stubs; HELP + header updated.
 
 
+
+## Phase 19: Two-Service Quant System — Cleanup & Data Layer [Milestone 7]
+User decision 2026-09-13: geometric detectors (Cup & Handle, Bull Flag, Double
+Bottom, Ascending Triangle, Flat Base) are DISABLED via a feature flag — NOT
+deleted (`patterns/geometric.py` + `legacy/` stay; flag=true restores them).
+Focus shifts to the quantitative detectors + the two-service funnel:
+Service A = daily screener (15:00 IDT) -> `watchlist_latest.json` + Telegram
+digest; Service B = intraday execution (16:25 IDT -> close) via IBKR paper
+bracket orders. Ultimate goal: fully automatic trading running in the cloud
+with the PC off (Phases 21.4 + 24).
+- [x] Task 19.1: Feature flag `ENABLE_GEOMETRIC_PATTERNS` (env, default false)
+  in `patterns/__init__.py` — `DETECTORS = (...) if flag else ()`; `evaluate_all`
+  returns (None, []) naturally on an empty tuple; every confluence branch in
+  `scan_all_patterns` verified None-safe with geometric off. Verify: `python -m
+  patterns` on synthetic C&H + flag fixtures -> geometric skipped, quant intact;
+  rerun flag=true -> FOUND results identical to pre-change baseline (the
+  non-deletion guarantee); `test_patterns.py` green in both modes. (Verified
+  2026-09-13: flag off -> geometric skipped cleanly, `test_patterns.py` asserts
+  10 quant unified dicts / 0 geometric leaks; flag=true -> `python -m patterns`
+  output byte-identical to the pre-change baseline, 15 unified dicts
+  (5 geometric + 10 quant). Flag also documented in `.env.example`.)
+- [x] Task 19.2: Auditor sweep — grep all `evaluate_all`/`scan_all_patterns`/
+  `DETECTORS` call sites (bulk_scanner, telegram_bot, gui, main, charting);
+  `python bulk_scanner.py --tickers AAPL,NVDA` end-to-end with geometric off:
+  zero import errors, quant hits only; `gui.py` opens. (Done 2026-09-13: audit
+  found `bulk_scanner.evaluate_ticker` + telegram_bot `/graph` on geometric-only
+  `evaluate_all` — both switched to `scan_all_patterns` so quant hits surface
+  with the flag off; `/graph` keeps the `_plain_match()` fallback; gui/main/
+  charting clean (charting imports only `_sma`). Added `--tickers AAPL,NVDA`
+  override to `bulk_scanner.main()`. Verified: flag off -> live MCP scan of
+  AAPL/NVDA, all 10 quant detectors executed (none firing today; NVDA ADX gate
+  detected=True correctly not picked as best), zero import errors,
+  `import gui` OK; flag=true -> AAPL Flat Base FOUND + NVDA Double Bottom
+  DEVELOPING through the same call site, charts + DB logging intact.)
+- [ ] Task 19.3: `scanner_query.py` — full-US-universe TradingView Scanner
+  query through the MCP boundary (tradingview-screener lib as fallback):
+  columns close, marketcap, volume + 50d avg vol, SMA50/150/200, ADX, +DI/-DI,
+  52w high/low, earnings date. Env: SCREENER_MIN_PRICE=15,
+  SCREENER_MIN_MCAP=1e9, SCREENER_MIN_VOL_50D=1_000_000. Edges: >1500 rows ->
+  sort by mcap, cap top 400 for Stage 2; column drift -> fail loudly (never
+  silent-empty); screener outage -> reuse stale watchlist_latest.json + Telegram
+  banner; earnings column missing -> Stage-2 fallback (skip exclusion, warn).
+  Verify: standalone run prints row count + min/max per filter, every row
+  satisfies the 3 hard gates, < 60s, identical counts across 2 runs.
+- [ ] Task 19.4: `history_service.py` — batch daily OHLCV (>= 260 bars) for
+  Stage-1 survivors + SPY via the existing MCP `fetch_histories_sync` path,
+  concurrent (MAX_CONCURRENT=6), in-process SPY cache. Edges: < 260 bars (recent
+  IPO) -> drop + log; MCP failure -> 2x backoff retry then drop; date
+  misalignment stock/SPY -> inner-join, require >= 200 common bars. Verify: 10
+  tickers + SPY -> each frame >= 260 rows and latest close within 0.5% of the
+  scanner close column (staleness guard); 50 tickers < 3 min wall clock.
+
+## Phase 20: Service A — Daily Funnel Screener (15:00 IDT) [Milestone 8]
+- [ ] Task 20.1: Stage 1 macro filter (pure fn over scanner columns): price >=
+  15; 50d avg vol >= 1M; mcap >= 1B; Minervini stack Close>SMA50>SMA150>SMA200
+  + SMA200 up 20 sessions + >= 30% off 52w low + within 25% of 52w high;
+  ADX(14) >= 20 with +DI > -DI. Fail-closed on NaN. Semantics reused from
+  `patterns/quantitative.py::minervini_trend_template` (detector stays for
+  per-candle re-eval). Verify: pytest hand-crafted rows — perfect stack PASS;
+  SMA200-up only 19 sessions FAIL; ADX 19 FAIL; +DI<-DI FAIL; NaN SMA150 FAIL;
+  100% branch coverage.
+- [ ] Task 20.2: Stage 2 precision pass (pure fns on daily bars): (a) TTM
+  Squeeze BB(20, 2.0s) inside KC(20, 1.5 ATR) — delegate to the existing
+  `ttm_squeeze`, add public `squeeze_range()` -> (bb_upper, kc_upper, on_bool)
+  for Service B breakout levels; (b) Mansfield RS = ((stock/SPY)/SMA(stock/SPY,
+  252)-1)*100 > 0 — expose the raw score for ranking (refactor of
+  `rs_new_high_mansfield`; 252 daily bars default, weekly-52 alt via config);
+  (c) ADR% = SMA(High-Low,20)/Close*100 >= 3.0; (d) earnings exclusion <= 5
+  calendar days. Edges: short SPY frame -> inner-align, need >= 200 common bars
+  else drop stock; NaN ADR -> drop. Verify: pytest synthetic fixtures — squeeze
+  range known to 4 decimals; linear outperformance vs SPY -> exact RS score;
+  underperformance -> excluded; flat -> ADR 0% excluded; manual BB/KC cross-check
+  on 60 rows of real AAPL.
+- [ ] Task 20.3: Rank survivors by Mansfield RS desc, cap 10-15, atomic-write
+  `watchlist_latest.json` (temp file + os.replace — never half-written) with
+  per-ticker: rank, mansfield_rs, adr_pct, squeeze_high/low, squeeze_on, atr14,
+  sma50, close, earnings_date, max_down_vol_10d (pocket-pivot baseline reused
+  by Service B). Edges: 0 candidates -> empty list + "no candidates" Telegram
+  + exit 0; > 15 survivors -> top by RS; stale-file guard consumed by B.
+  Verify: end-to-end run -> JSON valid, rank monotonic by RS, readable by a
+  fresh reader; fault-injected kill mid-write -> previous file intact.
+- [ ] Task 20.4: `notifier.send_watchlist_digest()` — executive summary HTML:
+  date, universe -> stage1 -> stage2 funnel counts, ranked table (ticker, RS,
+  ADR%, squeeze high, ATR14). Edges: empty-list message; 4096-char chunking;
+  send failure non-fatal (JSON is the source of truth). Verify: offline-assert
+  with stubbed requests (project convention), then live send; field-by-field
+  match vs the JSON.
+
+## Phase 21: Telegram Interactive Approval + trades.db [Milestone 9]
+- [ ] Task 21.1: `trade_store.py` + `trades.db` (separate from
+  scanner_results.db): trades(id, trade_date, ticker, signal_id, state
+  PENDING|APPROVED|REJECTED|EXECUTED|EXPIRED, breakout_price, stop_price,
+  target_price, shares, rvol, message_id, created_at, decided_at, expires_at,
+  + exit_price/exit_time/pnl_r for the Phase 24 profitability gate). UNIQUE
+  non-terminal trade per (ticker, trade_date) = no duplicate alerts / no
+  same-ticker second position. WAL + lock for bot-thread/executor-thread
+  concurrency. Startup recovery: orphan APPROVED (crash before placement) ->
+  EXPIRED + Telegram notice. Verify: pytest — duplicate insert rejected;
+  illegal transitions rejected; 2-process 200-op stress with no 'database is
+  locked'.
+- [ ] Task 21.2: `notifier.send_trade_approval(signal)` — sendMessage with
+  inline keyboard [✅ Approve]|[❌ Reject] (plain requests, no
+  python-telegram-bot); text = ticker, breakout px, RVOL, stop, 2.5R target,
+  shares; store message_id + expires_at = now + 3 min. Edges: send fail ->
+  stays PENDING, 2 retries then EXPIRED; duplicate PENDING ticker -> suppressed
+  + log. Verify: offline stub asserts markup + fields; live button press ->
+  callback observed via getUpdates.
+- [ ] Task 21.3: Callback handler in the `telegram_bot.py` long-poll loop:
+  callback_data approve:<signal_id>/reject:<signal_id>. TTL exact: decided >=
+  expires_at -> abort trade, edit message "⏰ Expired — price moved, trade
+  aborted", answerCallbackQuery, state EXPIRED; on-time approve -> APPROVED +
+  injected executor hook (zero IBKR dependency in this phase); on-time reject ->
+  REJECTED + edit; ALWAYS answerCallbackQuery. 30s sweeper: stale PENDING ->
+  EXPIRED + edit (covers the no-click case). Edges: double-tap -> idempotent
+  "already decided"; unknown signal_id -> safe answer. Verify: pytest fake
+  updates — in-TTL approve calls executor exactly once; +3m1s late press ->
+  EXPIRED, executor NOT called, expiry message asserted; reject path; double-
+  approve no-op. Live: real press < TTL executes the stub; TTL=5s test config
+  simulates the late press.
+- [ ] Task 21.4: Auto-mode seam `approval_flow.decide(signal) ->
+  APPROVED|REJECTED|EXPIRED` reading `TRADE_MODE` env (ASK = Telegram approval,
+  default for this phase; AUTO = immediately APPROVED, Phase 24) so full-auto
+  later is a ONE-FLAG switch with zero call-site changes. Verify: pytest both
+  modes through the same seam.
+
+## Phase 22: Service B — Live Execution Engine (16:25 IDT -> close) [Milestone 10]
+*New dependency `ib_insync` (or the maintained `ib_async` fork as a drop-in) —
+per Rules.md, ask the user before installing.*
+- [ ] Task 22.1: `ibkr_client.py` — connect TWS Paper 7497; stream 5s
+  real-time bars + tick data for watchlist tickers ONLY; reconnect watchdog
+  (exponential backoff 1s -> 60s, resubscribe on reconnect, Telegram notice on
+  drop/reconnect) for nightly Gateway resets. Edges: TWS down -> retry loop,
+  no crash; empty watchlist -> idle loop; timestamps -> exchange times from bar
+  events only. Verify: paper connect + accountSummary equity printed, AAPL >= 3
+  completed 5s bars; kill TWS -> auto-reconnect + resubscribe; 10 min error-free.
+- [ ] Task 22.2: `triggers.py` (pure fns): on COMPLETED 15m bar (5m fast-confirm)
+  — (1) breakout: bar high > squeeze_high (from JSON) or 55-period intraday
+  high; (2) pocket pivot: projected session volume > max_down_vol_10d (carried
+  in the JSON from Task 20.3); (3) RVOL >= 1.8 via a time-of-day volume curve
+  from 20 prior sessions (loaded once at open). Edges: < 30 min to close ->
+  skip (no trade time); gap-open above squeeze_high at 16:30 -> skip gaps +
+  log (configurable pullback-reclaim); halted (no bars 10 min) -> timeout +
+  unsubscribe; forming bar NEVER evaluated. Verify: replay pytest — clean
+  breakout + RVOL 2.2 + pocket -> fires; RVOL 1.3 -> no; late-day breakout ->
+  suppressed; double breakout same session -> one signal (DB dedup);
+  hand-computed RVOL cross-check.
+- [ ] Task 22.3: `risk_engine.py` (pure): shares = floor(equity*0.01 /
+  (1.5*ATR14)); stop = entry - 1.5*ATR; target = entry + 2.5*(entry - stop)
+  rounded to 0.01; shares == 0 -> discard + reason. Guards: ATR > 0 else
+  refuse; equity fetch fail -> refuse (never guess); max notional <= 20%
+  equity; stop < $1 -> skip. Verify: exact vectors — equity 100k / ATR 2 ->
+  333 sh, target entry+7.50; 30k / ATR 40 -> 5 sh; 30k / ATR 60 -> 0 -> discarded;
+  rounding idempotent.
+- [ ] Task 22.4: `executor.py` glue: trigger -> risk -> insert PENDING ->
+  send_trade_approval -> await decide() (Task 21.4 seam) -> on APPROVED place
+  the bracket (Task 22.5); max 3 concurrent approvals. Edges: second signal
+  same ticker while PENDING -> DB unique constraint rejects. Verify: live
+  paper trigger -> Telegram numbers match risk_engine; Approve < TTL -> stub
+  "would place"; TTL expiry -> EXPIRED.
+- [ ] Task 22.5: Atomic IBKR bracket via `ib_insync`: OCA group
+  `OCA_{ticker}_{ts}`, parent BUY marketable LIMIT at breakout +0.1% cap
+  (transmit=False), child1 SELL STOP at stop_price (transmit=False), child2
+  SELL LIMIT at target (transmit=True) — the single transmit=True child
+  activates all three. Persist all 3 order ids; orderStatusEvent -> EXECUTED +
+  Telegram fill confirm; EOD: cancel unfilled brackets (no GTC) + report.
+  Edges: partial fill -> OCA proportional handling, log; rejection (buying
+  power) -> orderStatus Cancelled -> state REJECTED + Telegram; disconnect
+  mid-place -> on reconnect reconcile `ib.openTrades()` vs DB BEFORE ever
+  re-placing (idempotency guard). Verify: TWS paper — 3 linked orders visible,
+  one OCA id; parent fill -> stop+target live, sibling cancelled on one fill;
+  reject path leaves zero orders; kill TWS between parent and child ->
+  reconcile detects the dangling parent.
+- [ ] Task 22.6: Trade outcome tracking for the profitability gate (Phase 24):
+  on child fill (stop or target) record exit_price, exit_time, pnl_r in
+  trades.db; daily Telegram P&L summary. Verify: forced stop-hit and target-hit
+  paper trades -> pnl_r = -1.0 / +2.5 recorded.
+
+## Phase 23: Orchestration, Scheduling & E2E Paper Test [Milestone 11]
+- [ ] Task 23.1: `service_b.py` entrypoint: wait until 16:25 IDT; load
+  `watchlist_latest.json` (abort + Telegram alert if stale > 20h); connect
+  IBKR; warm the RVOL curve; trigger loop until close-5min; EOD cancel/flatten;
+  daily summary -> DB + Telegram; exit. `--no-orders` dry-run flag. Verify:
+  one full session dry-run on live paper data: triggers fire, ZERO orders
+  placed, summary message correct.
+- [ ] Task 23.2: Scheduler wiring — 15:00 IDT Service A, 16:25 IDT Service B.
+  Windows-first: two Task Scheduler tasks (venv python; pythonw + the existing
+  `Start Stocks Analyzer.vbs` pattern for no console) — RECOMMENDED; alt:
+  extend `main.py --loop` in-process scheduler to chain A -> B; alt: WSL cron
+  (the literal cron path from the original spec). Edges: US-market holiday ->
+  skip both (holiday calendar check); stale/no watchlist -> B aborts with
+  alert; reboot mid-session -> B reconciles open orders from TWS on start,
+  never re-places. Verify: force-run both tasks early (14:00) -> A runs, B
+  refuses (not yet 16:25 / no session); holiday date in a test calendar ->
+  both no-op.
+- [ ] Task 23.3: End-to-end paper dress rehearsal: 15:00 screener -> JSON +
+  Telegram digest -> 16:25 Service B -> synthetic trigger (test override:
+  breakout threshold 1% BELOW market) -> Telegram approval -> Approve -> real
+  paper fill -> stop/target live -> EOD flatten report. Checklist: JSON rank
+  order == RS; alert has 2 buttons; approve < TTL fills in TWS; DB shows
+  EXECUTED with correct order ids; OCA sibling cancel on fill; EOD summary
+  reconciles DB vs `ib.fills()`; next-day rerun with zero state leakage.
+- [ ] Task 23.4: Runbook & config freeze: update `Rules.md` (geometric disabled
+  by design; MCP-only data rule intact), README two-service architecture
+  diagram, `.env.example` all new vars, pin ib_insync in requirements.txt.
+  Verify: fresh clone + .env fill + 2 scheduled tasks = full system runs;
+  grep proves zero yfinance imports outside `legacy/`.
+
+## Phase 24: Full Automation + Cloud Hosting (PC off) [Milestone 12]
+- [ ] Task 24.1: Flip to full-auto via the Task 21.4 seam — set
+  `TRADE_MODE=AUTO` (no Telegram wait; the approval message is still sent as an
+  FYI log). PROFITABILITY GATE before enabling: >= 20 paper trades, win rate
+  >= 40%, mean pnl_r > 0, max 3-day drawdown <= 8R — asserted by a script
+  reading trades.db; AUTO mode refuses to start until the gate passes. Edges:
+  gate fail -> stays ASK + Telegram "not ready for auto". Verify: gate script
+  on seeded synthetic trades; TRADE_MODE=AUTO end-to-end paper: signal ->
+  immediate bracket, no button press.
+- [ ] Task 24.2: Cloud plan — free tiers, decision point, pick ONE:
+  (a) RECOMMENDED Oracle Cloud Always Free VM (Ampere A1 4 OCPU/24GB RAM, free
+  forever, Ubuntu): runs IB Gateway headless (Xvfb) + Service A + Service B +
+  trades.db with the PC off; IBKR paper trading supported from a VPS; Telegram
+  unchanged. (b) Split: GitHub Actions scheduled workflow (free) for Service A
+  ONLY — cron is UTC-only so compute the IDT offset in-workflow (15:00 IDT =
+  12:00 UTC summer / 13:00 UTC winter), runs the screener, commits
+  watchlist_latest.json to the repo + sends the Telegram digest; Service B
+  stays local until (a). (c) AWS EC2 free tier (t3.micro, 12 months) — 1GB RAM
+  too tight for IB Gateway, NOT recommended. Edges: IBKR 2FA on Gateway start
+  -> paper mode + fixed config; VPS timezone -> Europe/Jerusalem or UTC with
+  tz-aware code; VPS reboot -> systemd Restart=always + startup reconcile
+  (Task 22.5). Verify: trial — install Gateway on the VM, 10-min ib_insync
+  session + live watchlist fetch from the VM.
+- [ ] Task 24.3: Deployment hardening: systemd (or Docker) units for Gateway +
+  service_a.timer + service_b.service; secrets via env file chmod 600; logs ->
+  files + Telegram error channel; disk watchdog; daily trades.db backup.
+  Verify: reboot the VM -> all units recover; simulate the Gateway nightly
+  reset -> watchdog reconnects (Task 22.1) and the next session is green.
+- [ ] Task 24.4: Ops runbook v2: fresh-VM setup walkthrough (Gateway install,
+  certificates, tz, units), failback-to-local procedure (same .env, host =
+  TWS machine), monitoring checklist. Verify: YOU complete the fresh-VM
+  walkthrough end-to-end without Cline help.

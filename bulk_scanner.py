@@ -39,7 +39,7 @@ from datetime import datetime
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from patterns import evaluate_all
+from patterns import scan_all_patterns
 import charting
 
 # ----------------------------------------------------------------------------
@@ -147,20 +147,30 @@ async def fetch_universe(session: ClientSession) -> list[str]:
         return sorted(set(merged))
 
 # ----------------------------------------------------------------------------
-# Pattern evaluation (delegates to patterns.py â€” five layouts)
+# Pattern evaluation (delegates to patterns.scan_all_patterns — all enabled
+# detectors: geometric (flag-gated) + quantitative)
 # ----------------------------------------------------------------------------
 def evaluate_ticker(candles: list[dict]) -> dict:
-    """Run all five detectors and pick the best-ranked match.
+    """Run ALL enabled detectors and pick the best-scoring detected match.
 
-    Returns {"status", "reason", "pattern", "details"} like the old single-
-    pattern verdict, plus "match" (the PatternMatch, for charting).
+    Phase 19 (Task 19.2): was evaluate_all (geometric-only). With
+    ENABLE_GEOMETRIC_PATTERNS off this still reports quantitative hits —
+    scan_all_patterns picks the best-scoring DETECTED unified entry and we
+    map it back to its PatternMatch (kept for charting/alerts). Return
+    shape is unchanged: {"status", "reason", "pattern", "details", "match"}.
     """
-    match, _all = evaluate_all(candles)
-    if match is None:
+    if not candles:
         return {"status": "NO_PATTERN", "reason": "No data", "pattern": "-",
                 "details": {}, "match": None}
-    return {"status": match.status, "reason": match.reason,
-            "pattern": match.name, "details": match.metrics, "match": match}
+    best, _all_unified, matches = scan_all_patterns(candles)
+    if best is not None:
+        match = next((m for m in matches if m.name == best["pattern"]), None)
+        if match is not None:
+            return {"status": match.status, "reason": match.reason,
+                    "pattern": match.name, "details": match.metrics,
+                    "match": match}
+    return {"status": "NO_PATTERN", "reason": "No data", "pattern": "-",
+            "details": {}, "match": None}
 
 
 
@@ -318,11 +328,11 @@ def print_report(relevant: list[dict], irrelevant: list[dict]) -> None:
     print("IRRELEVANT:", ", ".join(r["ticker"] for r in irrelevant) or "(none)")
 
 
-def main() -> None:
-    print(f"Bulk Multi-Pattern Scanner — Cup & Handle / Double Bottom / "
-          f"Ascending Triangle / Bull Flag / Flat Base "
-          f"(via tradingview-mcp, period={HISTORY_PERIOD})\n")
-    relevant, irrelevant = asyncio.run(run_scan())
+def main(universe: list[str] | None = None) -> None:
+    print(f"Bulk Multi-Pattern Scanner — all enabled detectors "
+          f"(geometric is flag-gated via ENABLE_GEOMETRIC_PATTERNS; "
+          f"via tradingview-mcp, period={HISTORY_PERIOD})\n")
+    relevant, irrelevant = asyncio.run(run_scan(universe))
     print_report(relevant, irrelevant)
 
     # --- interactive charts for every relevant ticker ------------------------
@@ -360,5 +370,13 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    # Task 19.2: optional explicit list — python bulk_scanner.py --tickers AAPL,NVDA
+    argv = sys.argv[1:]
+    _tickers = None
+    if "--tickers" in argv:
+        i = argv.index("--tickers")
+        if i + 1 < len(argv):
+            _tickers = [t.strip().upper() for t in argv[i + 1].split(",")
+                        if t.strip()]
+    main(_tickers)
 

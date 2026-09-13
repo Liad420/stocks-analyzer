@@ -1,6 +1,12 @@
 """patterns package - modular split of the patterns.py monolith (Phase 11)."""
 from __future__ import annotations
 
+import os
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
 from .base_helpers import (
     PatternMatch, STATUS_RANK,
     EXTREMA_ORDER, EXTREMA_PROMINENCE_PCT,
@@ -40,12 +46,27 @@ from .quantitative import (
     high_tight_flag, first_pullback_10ema, donchian_55_high, adx_dmi_gate,
 )
 
-DETECTORS = (detect_cup_and_handle, detect_double_bottom,
-             detect_ascending_triangle, detect_bull_flag, detect_flat_base)
+# Phase 19 / Task 19.1: geometric detectors are DISABLED by default — the
+# two-service quant system scans with the quantitative detectors only. The
+# code is NOT deleted: set ENABLE_GEOMETRIC_PATTERNS=true in .env
+# (1/true/yes/on, case-insensitive) to restore the exact pre-Phase-19
+# behaviour. DETECTORS=() makes evaluate_all a natural no-op: zero loops
+# -> (None, []) for every caller.
+ENABLE_GEOMETRIC_PATTERNS = (
+    os.environ.get("ENABLE_GEOMETRIC_PATTERNS", "false").strip().lower()
+    in ("1", "true", "yes", "on"))
+DETECTORS = ((detect_cup_and_handle, detect_double_bottom,
+              detect_ascending_triangle, detect_bull_flag, detect_flat_base)
+             if ENABLE_GEOMETRIC_PATTERNS else ())
 
 
 def evaluate_all(candles, debug=False):
-    """Run every geometric detector; return (best_match, all_results)."""
+    """Run every enabled geometric detector; return (best_match, all_results).
+
+    Geometric detectors are flag-gated (Phase 19, Task 19.1): with
+    ENABLE_GEOMETRIC_PATTERNS unset/false, DETECTORS is empty and this
+    returns (None, []) — a safe no-op for every caller.
+    """
     if not candles:
         return None, []
     results = []
@@ -166,6 +187,7 @@ def scan_all_patterns(data, debug=False, benchmark=None):
 
 __all__ = [
     "PatternMatch", "STATUS_RANK", "DETECTORS", "QUANT_DETECTORS",
+    "ENABLE_GEOMETRIC_PATTERNS",
     "evaluate_all", "scan_all_patterns",
     "detect_cup_and_handle", "detect_double_bottom",
     "detect_ascending_triangle", "detect_bull_flag", "detect_flat_base",
