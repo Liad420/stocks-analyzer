@@ -36,10 +36,13 @@ Watchlists:
   leaders   — RS feed (Task 17.5): relative strength — 1M/3M/6M performance
               all positive, volume > 1M, 10d avg volume > 1M, near 52w high
               (~15% band; Mansfield + precise RS rank verified in-app).
-  spring    — Shakeout feed (Task 17.6): spring setup — close within ~5% of
+  spring    — Shakeout feed (Task 17.6): spring setup — close within ~8% of
               the 1-month low (undercut zone), volume expanding > 1.3x the
               10d average, price still above the 200 SMA (uptrend context).
-              Reclaim timing verified locally by shakeout_reclaim().
+              STRICT by design: shakeout_reclaim() needs a 1-5% intraday
+              undercut of 20-bar support on 1.3x vol + reclaim close within
+              3 bars — often 0 focus hits. Other hits on these tickers are
+              secondary, not the setup. Reclaim timing verified locally.
   power     — power feed (Task 17.7): 1M gain > 20%, volume expansion,
               close above the 50 SMA, ADX > 20 with +DI > -DI (trending).
               HTF/Donchian/Pullback pole/flag geometry verified locally.
@@ -222,11 +225,14 @@ _POST_FILTERS = {
             df["volume"] > df["average_volume_10d_calc"] * 1.5
         ),
     ),
-    # Near the 1M low (reclaim zone) + volume expansion.
+    # Near the 1M low (undercut/reclaim zone) + volume expansion.
+    # 8% band (was 5%): the screener sees only close-vs-low, while the
+    # detector measures intraday undercuts — the wider net keeps true
+    # undercut-zone names that already reclaimed a few percent above.
     "spring": (
         ["close", "Low.1M", "volume", "average_volume_10d_calc"],
         lambda df: (
-            (df["close"] < df["Low.1M"] * 1.05)
+            (df["close"] < df["Low.1M"] * 1.08)
             & (df["volume"] > df["average_volume_10d_calc"] * 1.3)
         ),
     ),
@@ -270,7 +276,7 @@ SCREENER_PATTERNS: dict[str, str | tuple[str, ...] | None] = {
     "pocket": "Pocket Pivot",
     "vcp": "VCP Contraction",
     "leaders": "RS New High + Mansfield",
-    "spring": "Shakeout Reclaim",
+    "spring": "Shakeout + Reclaim",
     "power": ("High-Tight Flag", "Donchian 55 High",
               "First Pullback 10EMA"),
 }

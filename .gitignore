@@ -12,6 +12,9 @@ __pycache__/
 # Generated charts
 charts/
 
+# Runtime artifacts (Service A output; regenerated every run, read by Service B)
+watchlist_latest.json
+
 # Runtime logs
 logs/
 

@@ -178,17 +178,25 @@ def send_digest(detections: list[dict]) -> bool:
         return False
 
 
-def send_text(text: str) -> bool:
-    """Plain administrative message — used for self-monitoring alerts."""
+def send_text(text: str, parse_mode: str | None = None) -> bool:
+    """Plain administrative message — used for self-monitoring alerts.
+
+    ``parse_mode`` is opt-in (default None): self-monitoring/admin text stays
+    plain so a stray ``<`` in a ticker or traceback can never break the
+    message, while HTML digests (Task 20.4) pass "HTML" explicitly.
+    """
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
         log.warning("Telegram not configured — admin message not sent: %s", text)
         return False
+    payload: dict = {"chat_id": chat_id, "text": text[:4096]}
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
     try:
         resp = requests.post(
             API_BASE.format(token=token, method="sendMessage"),
-            json={"chat_id": chat_id, "text": text[:4096]},
+            json=payload,
             timeout=REQUEST_TIMEOUT)
         resp.raise_for_status()
         return resp.json().get("ok", False)
@@ -197,37 +205,160 @@ def send_text(text: str) -> bool:
         return False
 
 
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO,
-                        format="%(levelname)s %(name)s: %(message)s")
-    token = os.getenv("TELEGRAM_BOT_TOKEN")
-    if not token:
-        print("notifier.py self-test: SKIPPED — TELEGRAM_BOT_TOKEN not set.\n"
-              "Message @BotFather on Telegram -> /newbot -> paste the token "
-              "into .env, then re-run.")
-        raise SystemExit(0)
+def _chunk_html(text: str, limit: int = 4000) -> list:
+    """Split an HTML message on newlines so no chunk breaks a row mid-line."""
+    chunks, cur = [], []
+    cur_len = 0
+    for line in text.split("\n"):
+        if cur and cur_len + 1 + len(line) > limit:
+            chunks.append("\n".join(cur))
+            cur, cur_len = [], 0
+        cur.append(line)
+        cur_len += len(line) + 1
+    if cur:
+        chunks.append("\n".join(cur))
+    return chunks
 
-    if not os.getenv("TELEGRAM_CHAT_ID"):
-        # Auto-detect: the chat id shows up once you've messaged your bot.
-        resp = requests.get(
-            API_BASE.format(token=token, method="getUpdates"),
-            timeout=REQUEST_TIMEOUT)
-        updates = resp.json().get("result", [])
-        chats = {u["message"]["chat"]["id"]: u["message"]["chat"]["username"]
-                 for u in updates if "message" in u}
-        if not chats:
-            print("notifier.py self-test: BLOCKED — send your bot any message "
-                  "on Telegram first, then re-run to auto-detect the chat id.")
-        else:
-            chat_id, username = next(iter(chats.items()))
-            print(f"notifier.py self-test: chat id detected -> {chat_id}\n"
-                  f"Add this line to .env:  TELEGRAM_CHAT_ID={chat_id}  "
-                  f"(chat with @{username})")
-        raise SystemExit(0)
 
-    # Offline ordering check (no Telegram traffic): pattern priority
-    # first (Cup & Handle before Bull Flag before Flat Base), then
-    # FOUND before DEVELOPING on equal patterns, then ticker.
+def format_watchlist_digest(payload: dict, when: str | None = None) -> list:
+    """Render the Service A watchlist digest into Telegram-ready HTML chunks.
+
+    Returns a list of message chunks (>= 1): the funnel head + one ranked row
+    per line (ticker, RS, ADR%, squeeze high, ATR14). Long tables split on row
+    boundaries at <= 4000 chars per chunk (Telegram's hard limit is 4096) and
+    every continuation chunk repeats the head so it still makes sense alone.
+    Kept separate from the send so the digest can be asserted offline.
+    """
+    from datetime import datetime
+
+    rows = (payload or {}).get("rows", []) or []
+    funnel = (payload or {}).get("funnel", {}) or {}
+    when = when or datetime.now().strftime("%Y-%m-%d")
+    if not rows:
+        return [f"📋 <b>Watchlist {when}</b> — no candidates today."]
+    head = (f"📋 <b>Watchlist {when}</b> — "
+            f"{funnel.get('stage1', '?')} screened → "
+            f"{funnel.get('stage2', len(rows))} selected\n")
+    body = [head]
+    for r in rows:
+        body.append(
+            f"{r.get('rank', '?')}. <b>{_esc(r.get('ticker', '?'))}</b> "
+            f"RS {r.get('mansfield_rs', 0):.1f} | "
+            f"ADR {r.get('adr_pct', 0):.1f}% | "
+            f"SQZ ${r.get('squeeze_high', 0):,.2f} | "
+            f"ATR {r.get('atr14', 0):,.2f}")
+    chunks = _chunk_html("\n".join(body))
+    return [chunks[0]] + [head + c for c in chunks[1:]]
+
+
+def send_watchlist_digest(payload: dict, when: str | None = None) -> bool:
+    """Executive summary of a Task 20.3 watchlist (Phase 20, Task 20.4).
+
+    HTML: date, universe -> stage-1 -> stage-2 funnel counts, ranked table
+    (ticker, RS, ADR%, squeeze high, ATR14). Empty list -> short "no
+    candidates" message. Send failure is non-fatal — the JSON on disk is the
+    source of truth, this is just the Telegram view of it.
+    """
+    ok = True
+    for chunk in format_watchlist_digest(payload, when):
+        ok = send_text(chunk, parse_mode="HTML") and ok
+    return ok
+
+
+def verify_watchlist_digest_offline() -> None:
+    """Offline asserts for send_watchlist_digest (stubbed requests)."""
+    import notifier as _self
+
+    import json as _json
+    import shutil as _sh
+    import tempfile as _tf
+
+    _tmp_dir = _tf.mkdtemp()
+    _wl_path = os.path.join(_tmp_dir, "watchlist_latest.json")
+    _sent = []
+    _modes = []
+    _orig_post = requests.post
+
+    class _FakeResp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"ok": True}
+
+    def _fake_post(url, json=None, timeout=None):
+        _sent.append(json["text"])
+        _modes.append(json.get("parse_mode"))
+        return _FakeResp()
+
+    requests.post = _fake_post
+    try:
+        wl = {"funnel": {"stage1": 40, "stage2": 2},
+              "rows": [
+                  {"rank": 1, "ticker": "AAA", "mansfield_rs": 5.61,
+                   "adr_pct": 5.98, "squeeze_high": 115.05, "atr14": 6.86},
+                  {"rank": 2, "ticker": "B<B", "mansfield_rs": 4.12,
+                   "adr_pct": 3.5, "squeeze_high": 60.0, "atr14": 2.1}]}
+        assert _self.send_watchlist_digest(wl, when="2026-09-14") is True
+        assert len(_sent) == 1, _sent                       # single chunk
+        txt = _sent[0]
+        assert "2026-09-14" in txt and "40 screened → 2 selected" in txt, txt
+        assert "1. <b>AAA</b>" in txt and "RS 5.6" in txt, txt
+        assert "SQZ $115.05" in txt and "ATR 6.86" in txt, txt
+        assert "ADR 6.0%" in txt and "ADR 3.5%" in txt, txt
+        assert "2. <b>B&lt;B</b>" in txt, txt               # row 2 + escaped
+        assert _modes[-1] == "HTML", _modes                 # parse_mode sent
+
+        # Field-by-field vs the JSON on disk: write the payload out, read it
+        # back, and assert EVERY field of every row renders in the digest.
+        with open(_wl_path, "w", encoding="utf-8") as fh:
+            _json.dump(wl, fh)
+        back = _json.load(open(_wl_path, encoding="utf-8"))
+        rendered = "\n".join(_self.format_watchlist_digest(back, "2026-09-14"))
+        assert (f"{back['funnel']['stage1']} screened → "
+                f"{back['funnel']['stage2']} selected") in rendered, rendered
+        assert "Watchlist 2026-09-14" in rendered, rendered
+        for r in back["rows"]:
+            assert f"{r['rank']}. <b>{_self._esc(r['ticker'])}</b>" in rendered
+            assert f"RS {r['mansfield_rs']:.1f}" in rendered, r
+            assert f"ADR {r['adr_pct']:.1f}%" in rendered, r
+            assert f"SQZ ${r['squeeze_high']:,.2f}" in rendered, r
+            assert f"ATR {r['atr14']:,.2f}" in rendered, r
+        _sent.clear()
+        assert _self.send_watchlist_digest({"rows": []},
+                                           when="2026-09-14") is True
+        assert "no candidates" in _sent[0], _sent           # empty path
+        _sent.clear()
+        big = {"funnel": {"stage1": 400, "stage2": 200},
+               "rows": [{"rank": i + 1, "ticker": f"S{i:03d}",
+                         "mansfield_rs": 9.9, "adr_pct": 5.0,
+                         "squeeze_high": 100.0 + i, "atr14": 3.0}
+                        for i in range(200)]}
+        assert _self.send_watchlist_digest(big, when="2026-09-14") is True
+        assert len(_sent) > 1, len(_sent)                   # chunked
+        assert all(len(c) <= 4096 for c in _sent), \
+            max(len(c) for c in _sent)                      # each fits
+        assert all("Watchlist 2026-09-14" in c for c in _sent), \
+            "every chunk keeps the head"                    # context kept
+        joined = "\n".join(_sent)
+        assert "S000" in joined and "S199" in joined, "no row lost"
+        _sent.clear()
+
+        def _boom(url, json=None, timeout=None):
+            raise requests.ConnectionError("offline-simulated")
+
+        requests.post = _boom
+        assert _self.send_watchlist_digest(wl, when="2026-09-14") is False
+    finally:
+        requests.post = _orig_post
+        _sh.rmtree(_tmp_dir, ignore_errors=True)
+    print("notifier.py self-test: watchlist digest offline asserts PASSED")
+
+
+def verify_digest_ordering_offline() -> None:
+    """Offline ordering check (no Telegram traffic): pattern priority first
+    (Cup & Handle before Bull Flag before Flat Base), then FOUND before
+    DEVELOPING on equal patterns, then ticker."""
     sample_rows = [
         {"ticker": "ZZ", "pattern": "Flat Base", "status": "FOUND"},
         {"ticker": "AA", "pattern": "Cup & Handle", "status": "DEVELOPING"},
@@ -239,6 +370,45 @@ if __name__ == "__main__":
         f"digest ordering broken: got {order}"
     print(f"notifier.py self-test: digest ordering OK -> {order}")
 
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO,
+                        format="%(levelname)s %(name)s: %(message)s")
+
+    # Offline asserts first — no network, no credentials required.
+    verify_digest_ordering_offline()
+    verify_watchlist_digest_offline()
+
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    if not token:
+        print("notifier.py self-test: OFFLINE CHECKS PASSED — live send "
+              "SKIPPED (TELEGRAM_BOT_TOKEN not set).\n"
+              "Message @BotFather on Telegram -> /newbot -> paste the token "
+              "into .env, then re-run for the live delivery check.")
+        raise SystemExit(0)
+
+    if not os.getenv("TELEGRAM_CHAT_ID"):
+        # Auto-detect: the chat id shows up once you've messaged your bot.
+        resp = requests.get(
+            API_BASE.format(token=token, method="getUpdates"),
+            timeout=REQUEST_TIMEOUT)
+        updates = resp.json().get("result", [])
+        chats = {u["message"]["chat"]["id"]:
+                 u["message"]["chat"].get("username")
+                 for u in updates if "message" in u}
+        if not chats:
+            print("notifier.py self-test: OFFLINE CHECKS PASSED — chat id not "
+                  "yet known. Send your bot any message on Telegram first, "
+                  "then re-run to auto-detect the chat id.")
+        else:
+            chat_id, username = next(iter(chats.items()))
+            print(f"notifier.py self-test: OFFLINE CHECKS PASSED — chat id "
+                  f"detected -> {chat_id}\n"
+                  f"Add this line to .env:  TELEGRAM_CHAT_ID={chat_id}  "
+                  f"(chat with @{username})")
+        raise SystemExit(0)
+
+    # Live delivery smoke test — only runs with token + chat id configured.
     demo_risk = {"entry": 520.10, "stop_loss": 495.20, "risk_pct": 4.79,
                  "take_profit_1": 560.00, "take_profit_2": 590.10,
                  "reward_risk": 2.02, "rr_ok": True}
@@ -252,5 +422,35 @@ if __name__ == "__main__":
                   "take_profit_1": 108.00, "take_profit_2": 115.00},
          "status": "DEVELOPING"},
     ]), "digest send failed — check token/chat id"
+    assert send_text("🧪 <b>notifier</b> send_text HTML smoke test",
+                     parse_mode="HTML"), "send_text HTML send failed"
+
+    # --- Task 20.4 live check: digest the REAL watchlist when one exists ----
+    import json as _json
+
+    _wl_file = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "watchlist_latest.json")
+    if os.path.exists(_wl_file):
+        with open(_wl_file, encoding="utf-8") as fh:
+            payload = _json.load(fh)
+        source = (f"live watchlist_latest.json — "
+                  f"{len(payload.get('rows', []))} row(s)")
+    else:
+        payload = {"funnel": {"stage1": 42, "stage2": 2}, "note": None,
+                   "rows": [
+                       {"rank": 1, "ticker": "TEST", "mansfield_rs": 5.61,
+                        "adr_pct": 5.98, "squeeze_high": 115.05, "atr14": 6.86,
+                        "squeeze_low": 88.0, "squeeze_on": True, "sma50": 105.0,
+                        "close": 112.4, "earnings_date": None,
+                        "max_down_vol_10d": 8000000},
+                       {"rank": 2, "ticker": "TEST2", "mansfield_rs": 4.12,
+                        "adr_pct": 3.5, "squeeze_high": 60.0, "atr14": 2.1,
+                        "squeeze_low": 50.0, "squeeze_on": False,
+                        "sma50": 55.0, "close": 58.2, "earnings_date": None,
+                        "max_down_vol_10d": None}]}
+        source = "demo payload (no watchlist_latest.json yet)"
+    assert send_watchlist_digest(payload), "watchlist digest live send failed"
+    print(f"notifier.py self-test: live watchlist digest delivered "
+          f"[{source}]")
     print("notifier.py self-test: ALL CHECKS PASSED "
-          "(test alert + digest delivered to Telegram)")
+          "(test alert + digest + HTML text + watchlist digest delivered)")

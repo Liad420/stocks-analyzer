@@ -2,7 +2,7 @@
 
 *Instructions for Cline: Follow these phases sequentially. Mark tasks with `[x]` when completed and tested. Pause and ask the user for confirmation before starting a new Phase.*
 
-*Last updated 2026-09-13 — Phases 19–24 appended (Two-Service Quant System, Milestones 7–12). Package status noted per phase — ask the user before installing anything new (per Rules.md).*
+*Last updated 2026-09-14 — Phase 20 (Service A daily funnel) COMPLETE & E2E-verified live; Phases 25–26 appended (Web Analytics Dashboard + Service C Intraday Future Extension) + Task 22.7 swing SL updater + Task 26.4 intraday trailing engine. Package status noted per phase — ask the user before installing anything new (per Rules.md).*
 
 ## Phase 1: Foundation & Safe State
 - [x] Task 1.1: Create/verify `.gitignore` (ensure `.env`, `*.db`, `__pycache__/`, `charts/` are ignored). ✅ Done & committed with the roadmap initialization.
@@ -90,7 +90,7 @@
 - [x] Task 14.1: `vcp_contraction` (Minervini) — 2-4 contractions over 30-60 bars, ATR(10)/range shrinks > 20% per leg, price range < 6%, volume dries vs SMA50.
 - [x] Task 14.2: `rs_new_high_mansfield` + market regime gate — RS = Close/SPY, Mansfield = RS/SMA200(RS)-1 > 0, RS 52w rank >= 80, SPY > SMA200 => MARKET_RISK_ON.
 - [x] Task 14.2b: `scan benchmark=` passthrough + RS+Minervini confluence (+8) + risk-off haircut (-5). (Shipped with 14.2: verified in code — `scan_all_patterns(benchmark=)` routes to RS only; confluence/haircut blocks live in `patterns/__init__.py`.)
-- [x] Task 14.3: `shakeout_reclaim` (Wyckoff Spring) — 1-3% undercut of 20-bar low on expansion, reclaim within 3 bars + 1.5x SMA50 vol; stop = shakeout low -2%.
+- [x] Task 14.3: `shakeout_reclaim` (Wyckoff Spring) — 1-5% undercut of 20-bar low on expansion (detector band `0.01 <= depth <= 0.05`, name "Shakeout + Reclaim"), reclaim within 3 bars + 1.5x SMA50 vol; stop = shakeout low -2%.
 
 ## Phase 15: Tier-2 Triggers [Milestone 3c, stepwise]
 - [x] Task 15.1: `high_tight_flag` — +40-80% in 15-25 bars on 2x vol, 3-5 bar flag < 10% deep.
@@ -114,7 +114,7 @@ in `watchlists.WATCHLISTS` + GUI tab + `--watchlist` flag for free (registry-dri
 - [x] Task 17.3: `pocket` (Pocket Pivot feed) — up-day + close > SMA50 + Perf.W > 3% server-side + local post-filter vol > 1.5x 10d avg (verified live: ACVA/HPQ/VG/SBET…).
 - [x] Task 17.4: `vcp` (VCP feed) — Volatility.W < 8 + contracting (W < M) + vol drying + large-cap server-side + local post-filter within ~15% of 52w high (verified live: 15 names incl. V/MA/KO).
 - [x] Task 17.5: `leaders` (RS feed) — 1M/3M/6M Perf > 0 + vol filters server-side + local post-filter within ~15% of 52w high (verified live: DELL/AMD/HPE…).
-- [x] Task 17.6: `spring` (Shakeout feed) — up-day + above SMA200 server-side + local post-filter within ~5% above 1M low + vol > 1.3x (verified live: KHC/CCC/VTRS — rare by design).
+- [x] Task 17.6: `spring` (Shakeout feed) — up-day + above SMA200 server-side + local post-filter within 8% above 1M low (was 5%; widened 2026-09-14 because the screener sees only close-vs-low while the detector measures intraday undercuts — the wider net keeps true undercut-zone names that already reclaimed a few percent above) + vol > 1.3x; label renamed "Shakeout Reclaim" -> "Shakeout + Reclaim" to match the detector's own name (verified live: KHC/CCC/VTRS — rare by design: the detector needs a 1-5% undercut on 1.3x vol + reclaim within 3 bars, so 0 focus hits is normal).
 - [x] Task 17.7: `power` (High-Tight/Donchian/Pullback feed) — Perf.1M > 20 + above SMA50 + ADX > 20 + Recommend.All > 0 server-side + local vol expansion post-filter (verified live: 15 trending runners).
 - [x] Task 17.8: Wire feeds into `main.py`/`gui.py` (registry-driven: `TAB_TITLES` extended — tabs auto-appear; `main.py --watchlist` + `bulk_scanner.py` universe work via `get_watchlist` unchanged) + docs table in `watchlists.py` header.
 
@@ -206,8 +206,8 @@ with the PC off (Phases 21.4 + 24).
   staleness — reproduces via the raw MCP path) -> guard is now
   is_truly_stale() = pct > 0.5% AND last bar > 3d old; pure fns unit-checked.)
 
-## Phase 20: Service A — Daily Funnel Screener (15:00 IDT) [Milestone 8]
-- [ ] Task 20.1: Stage 1 macro filter (pure fn over scanner columns): SPY
+## Phase 20: Service A — Daily Funnel Screener (15:00 IDT) ✅ COMPLETE [Milestone 8]
+- [x] Task 20.1: Stage 1 macro filter (pure fn over scanner columns): SPY
   REGIME GATE first — Service A fetches the SPY frame (already required for
   Mansfield RS) and checks SPY close > SMA50; if below, abort the whole
   screener for the day (no stocks screened, no Stage-2 calls) and send one
@@ -221,8 +221,11 @@ with the PC off (Phases 21.4 + 24).
   per-candle re-eval). Verify: pytest hand-crafted rows — SPY below SMA50 ->
   abort + abort message text asserted, zero per-ticker calls; perfect stack
   PASS; SMA200-up only 19 sessions FAIL; ADX 19 FAIL; +DI<-DI FAIL; NaN SMA150
-  FAIL; 100% branch coverage.
-- [ ] Task 20.2: Stage 2 precision pass (pure fns on daily bars): (a) TTM
+  FAIL; 100% branch coverage. ✅ Done & self-tested 2026-09-14:
+  `stage1_filter.py` (spy_regime_ok/filter_row/filter_universe, fail-closed;
+  30%-off-low per roadmap text; SMA200-20d slope via caller-supplied 21-pt
+  series — pipeline note: Stage-1 needs that history or the gate rejects all).
+- [x] Task 20.2: Stage 2 precision pass (pure fns on daily bars): (a) TTM
   Squeeze BB(20, 2.0s) inside KC(20, 1.5 ATR) — delegate to the existing
   `ttm_squeeze`, add public `squeeze_range()` -> (bb_upper, kc_upper, on_bool)
   for Service B breakout levels; (b) Mansfield RS = ((stock/SPY)/SMA(stock/SPY,
@@ -233,8 +236,26 @@ with the PC off (Phases 21.4 + 24).
   else drop stock; NaN ADR -> drop. Verify: pytest synthetic fixtures — squeeze
   range known to 4 decimals; linear outperformance vs SPY -> exact RS score;
   underperformance -> excluded; flat -> ADR 0% excluded; manual BB/KC cross-check
-  on 60 rows of real AAPL.
-- [ ] Task 20.3: Rank survivors by Mansfield RS desc, cap 10-15, atomic-write
+  on 60 rows of real AAPL. ✅ Done & self-tested 2026-09-14:
+  `stage2_precision.py` (squeeze_range delegates to ttm_squeeze; raw roadmap
+  SMA252 score — NOT the detector's SMA200, detector untouched; ADR%>=3;
+  <=5d earnings exclusion, unknown-date fail-open+warn; full-pass + one
+  failure per gate asserted; BB/KC edges to 4 decimals; RS exact-score).
+  ✅ CORRECTION 2026-09-14 (caught by the 20.3 live E2E, not by the offline
+  asserts): `squeeze_low` was mis-wired to kc_UPPER — inside a squeeze the
+  Bollinger bands sit INSIDE the Keltner channel, so BOTH Keltner edges are
+  above the Bollinger top and the JSON came out with squeeze_low > squeeze_high
+  (live: NTRA 342.38 vs 344.16). Now: squeeze_high = bb_upper (tight coil top
+  = Task 22.2's trigger), squeeze_low = bb_lower (coil floor), plus a carried
+  squeeze_kc_upper (the wider confirmation level from this task's tuple, which
+  Service B only ever sees through the JSON). New public `squeeze_bands()`
+  returns all four edges from ONE detector call; `squeeze_range()` keeps the
+  spec'd (bb_upper, kc_upper, on) triple as a thin wrapper. Self-test now
+  asserts the containment kc_lower <= bb_lower <= bb_upper <= kc_upper and
+  squeeze_low < squeeze_high on a real verdict. Also deleted a stray duplicated
+  `squeeze_range` at EOF (leftover from the interrupted session) that was
+  shadowing the real definition.
+- [x] Task 20.3: Rank survivors by Mansfield RS desc, cap 10-15, atomic-write
   `watchlist_latest.json` (temp file + os.replace — never half-written) with
   per-ticker: rank, mansfield_rs, adr_pct, squeeze_high/low, squeeze_on, atr14,
   sma50, close, earnings_date, max_down_vol_10d (pocket-pivot baseline reused
@@ -242,12 +263,47 @@ with the PC off (Phases 21.4 + 24).
   + exit 0; > 15 survivors -> top by RS; stale-file guard consumed by B.
   Verify: end-to-end run -> JSON valid, rank monotonic by RS, readable by a
   fresh reader; fault-injected kill mid-write -> previous file intact.
-- [ ] Task 20.4: `notifier.send_watchlist_digest()` — executive summary HTML:
+  ✅ Done & self-tested 2026-09-14: `service_a.py::build_watchlist` (thin
+  glue — Stage-1 -> fetch_batch seam -> stage2_evaluate -> RS-desc rank ->
+  atomic temp+os.replace JSON; max_down_vol_10d read STRAIGHT from the
+  pocket_pivot detector's own metrics, never re-implemented; abort/empty/
+  cap-15/monotonic/kill-keeps-old/missing-SPY-loud verified offline).
+  ✅ E2E LIVE 2026-09-14: `service_a.py::run_daily` + `python service_a.py
+  --live` (the seam Task 23.2's scheduler will call). Pipeline: SPY bars ALONE
+  -> regime gate -> `stage1_filter.prefilter_row` (new public history-free
+  gate subset, so a zig-zag around the SMA200-slope pre-pass) -> 2y bars for
+  pre-pass survivors ONLY -> `service_a.sma200_series` (fail-closed < 220
+  bars) -> build_watchlist -> digest read back FROM THE FILE. Live: universe
+  1122 -> pre-pass 32 -> 32 frames/0 dropped in 15.4s -> Stage-1 32 -> Stage-2
+  4 -> rank 1-4 monotonic by Mansfield RS (NTRA 39.8 / SNOW 36.7 / NTAP 35.9 /
+  HUM 35.8) + "thin watchlist (4 < 10)" warning + Telegram digest delivered.
+  Determinism: the second live run reproduced universe_count 1122 -> pre-pass
+  32 -> 32 frames/0 dropped in 15.2s -> Stage-1 32 -> Stage-2 4 exactly (the
+  scanner module's MAX_STAGE2=400 cap means the funnel walks the top-400 rows
+  by market cap). Offline asserts cover: abort day = ONE
+  message, zero per-stock fetches, NO file written; empty pre-pass = empty
+  JSON + no-candidates digest; screener outage = stale-file banner + digest
+  reuse, and no-file outage = single warning, no digest.
+- [x] Task 20.4: `notifier.send_watchlist_digest()` — executive summary HTML:
   date, universe -> stage1 -> stage2 funnel counts, ranked table (ticker, RS,
   ADR%, squeeze high, ATR14). Edges: empty-list message; 4096-char chunking;
   send failure non-fatal (JSON is the source of truth). Verify: offline-assert
   with stubbed requests (project convention), then live send; field-by-field
-  match vs the JSON.
+  match vs the JSON. ✅ Done & self-tested 2026-09-14:
+  `format_watchlist_digest()` (pure render -> chunk list, kept separate from
+  the send so it is assertable without network) + `send_watchlist_digest()`
+  sending each chunk with parse_mode=HTML via the extended
+  `send_text(text, parse_mode=None)` (opt-in HTML: admin/self-monitoring text
+  stays plain so a stray "<" can never break a traceback message).
+  Offline asserts: funnel head ("N screened → M selected"), per-row ticker /
+  RS / ADR% / SQZ / ATR to one decimal, HTML escaping of a "<" ticker, empty
+  list -> "no candidates", 200 rows -> chunked with every chunk <= 4096 AND
+  the head repeated, no row lost (S000..S199), connection error -> False, plus
+  a JSON round-trip: payload written to disk, re-read, and EVERY field of every
+  row asserted to render (the "field-by-field match vs the JSON" requirement).
+  Live 2026-09-14: the real `watchlist_latest.json` (4 rows, NTRA/SNOW/NTAP/
+  HUM) sent through the digest path + the alert/digest/HTML smoke tests —
+  the digest is now generated FROM THE FILE on disk, never from memory.
 
 ## Phase 21: Telegram Interactive Approval + trades.db [Milestone 9]
 - [ ] Task 21.1: `trade_store.py` + `trades.db` (separate from
@@ -362,6 +418,7 @@ logic; gap-through-target locks the MOC-equivalent gain at next open.*
   R, closed trades with realized pnl_r). Verify: crash-between-fill-and-write
   -> orphan detected + re-logged on next start; forced stop-hit and target-hit
   paper trades -> pnl_r = -1.0 / +2.5 recorded; summary lists carry + closed.
+- [ ] Task 22.7: Swing stop-loss updater (`trail_manager.py`, GTC modify-only): breakeven mover + profit lock for Service B. On completed 15m bar (multi-day aware, runs every session for open swing carry): at +1R unrealized -> modify the working GTC STOP child to entry (+ commission buffer, never below entry); at +2R -> modify STOP to +1R lock (entry + 1x initial risk). Rules: SL only ever moves UP (never down/wider); modify via `ib.modifyStop()` on the live GTC child — never cancel/replace the bracket, never touch the GTC target; every move logged to trades.db (stop_history) + Telegram ("AAPL SL 180.20 -> 185.10 breakeven @ +1R"). Crash-safe: recompute desired SL from DB entry/stop + current price on every start (no in-memory state). Does NOT apply Chandelier/ATR trailing yet (too tight for overnight wiggle room — future upgrade). Verify: paper — force +1R -> STOP repriced to breakeven, GTC target untouched, OCA link intact; force +2R -> STOP at +1R lock; pullback after breakeven exits ~0R (scratch) not -1R; kill/restart mid-trail -> recompute + resume with no duplicate modifies.
 
 ## Phase 23: Orchestration, Scheduling & E2E Paper Test [Milestone 11]
 - [ ] Task 23.1: `service_b.py` entrypoint (SWING — no EOD flatten):
@@ -454,3 +511,14 @@ logic; gap-through-target locks the MOC-equivalent gain at next open.*
   (next-morning: open positions + GTC children present; orphan scan clean).
   Verify: YOU complete the fresh-VM
   walkthrough end-to-end without Cline help.
+
+## Phase 25: Web Analytics Dashboard (Streamlit)
+- [ ] Task 25.1: Read-Only Data Layer. Create a lightweight Streamlit web app (`dashboard.py`) that safely reads from `trades.db` in read-only mode, ensuring it never locks the database and interferes with Service B's live execution.
+- [ ] Task 25.2: Performance Metrics. Implement an interactive UI displaying the live Equity Curve, Win Rate, Risk-to-Reward distribution, and Maximum Drawdown metrics based on the executed trades.
+- [ ] Task 25.3: Cloud Accessibility. Configure the web dashboard to run on a secure port alongside the bot on the cloud VPS (from Phase 24), optionally secured behind basic authentication or a reverse proxy so I can view my bot's performance from my phone anywhere.
+
+## Phase 26: Service C — Intraday Execution Pipeline (Future Extension)
+- [ ] Task 26.1: Architecture Isolation. Create a strictly isolated `service_c.py` that does not share state with the Swing Trading `service_b.py`. This ensures intraday logic never accidentally closes long-term swing positions.
+- [ ] Task 26.2: Dual Order-Management Approaches. Implement two strictly separated exit paths: (1) Swing (Service B): GTC bracket — parent + GTC STOP + GTC LIMIT target that survive overnight, NEVER flattened at EOD (only unfilled parents may be cancelled); (2) Intraday (Service C): DAY-only bracket — tight VWAP/EMA trailing stops, maximum holding times, and a hard "Flatten at End of Day" (EOD) function strictly for Service C trades to avoid overnight gap risks (PDT 3-in-5 rule eliminated June 2026 — no day-trade counter needed). Enforced by `service` tag / order TIF so B never flattens swing carry and C never touches B's GTC children.
+- [ ] Task 26.3: Strategy Allocation. Split account risk seamlessly (e.g., 0.75% allocated to Swing setups, 0.25% allocated to Intraday setups).
+- [ ] Task 26.4: Intraday trailing engine (Service C, DAY-only). Tight `trail_manager` mode strictly for intraday: VWAP/EMA (e.g., 9-EMA) trailing stop updated on fast bars, plus a max-holding-time stop (e.g., 60 min) and the hard EOD flatten from Task 26.2. DAY TIF only — nothing ever becomes GTC, nothing carries overnight. Verify: paper — winner trails up tick-by-tick, loser exits at tight stop, any open C position flattened by 22:55 IDT, B swing carry untouched.
