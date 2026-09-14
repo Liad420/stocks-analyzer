@@ -207,14 +207,21 @@ with the PC off (Phases 21.4 + 24).
   is_truly_stale() = pct > 0.5% AND last bar > 3d old; pure fns unit-checked.)
 
 ## Phase 20: Service A — Daily Funnel Screener (15:00 IDT) [Milestone 8]
-- [ ] Task 20.1: Stage 1 macro filter (pure fn over scanner columns): price >=
-  15; 50d avg vol >= 1M; mcap >= 1B; Minervini stack Close>SMA50>SMA150>SMA200
-  + SMA200 up 20 sessions + >= 30% off 52w low + within 25% of 52w high;
-  ADX(14) >= 20 with +DI > -DI. Fail-closed on NaN. Semantics reused from
+- [ ] Task 20.1: Stage 1 macro filter (pure fn over scanner columns): SPY
+  REGIME GATE first — Service A fetches the SPY frame (already required for
+  Mansfield RS) and checks SPY close > SMA50; if below, abort the whole
+  screener for the day (no stocks screened, no Stage-2 calls) and send one
+  Telegram message: "Market in downtrend. Cash is safe. Screening aborted."
+  (prevents buying breakouts into a crashing market — bull-trap guard, per
+  QuantConnect backtest evidence). Then per-ticker (fail-closed on NaN):
+  price >= 15; 50d avg vol >= 1M; mcap >= 1B; Minervini stack
+  Close>SMA50>SMA150>SMA200 + SMA200 up 20 sessions + >= 30% off 52w low +
+  within 25% of 52w high; ADX(14) >= 20 with +DI > -DI. Semantics reused from
   `patterns/quantitative.py::minervini_trend_template` (detector stays for
-  per-candle re-eval). Verify: pytest hand-crafted rows — perfect stack PASS;
-  SMA200-up only 19 sessions FAIL; ADX 19 FAIL; +DI<-DI FAIL; NaN SMA150 FAIL;
-  100% branch coverage.
+  per-candle re-eval). Verify: pytest hand-crafted rows — SPY below SMA50 ->
+  abort + abort message text asserted, zero per-ticker calls; perfect stack
+  PASS; SMA200-up only 19 sessions FAIL; ADX 19 FAIL; +DI<-DI FAIL; NaN SMA150
+  FAIL; 100% branch coverage.
 - [ ] Task 20.2: Stage 2 precision pass (pure fns on daily bars): (a) TTM
   Squeeze BB(20, 2.0s) inside KC(20, 1.5 ATR) — delegate to the existing
   `ttm_squeeze`, add public `squeeze_range()` -> (bb_upper, kc_upper, on_bool)
@@ -279,9 +286,19 @@ with the PC off (Phases 21.4 + 24).
   later is a ONE-FLAG switch with zero call-site changes. Verify: pytest both
   modes through the same seam.
 
-## Phase 22: Service B — Live Execution Engine (16:25 IDT -> close) [Milestone 10]
+## Phase 22: Service B — Swing Execution Engine (16:25 IDT -> market close) [Milestone 10]
 *New dependency `ib_insync` (or the maintained `ib_async` fork as a drop-in) —
 per Rules.md, ask the user before installing.*
+*SWING DESIGN (2026-09-14): this engine opens MULTI-DAY swing positions. All
+bracket orders are tif='GTC' (Good-Til-Cancelled); the engine NEVER flattens
+or cancels working stop/target children at end-of-day. Open positions — and
+their live stop/target — are left alone overnight and across sessions until
+the STOP or TARGET child fills. Only the unfilled PARENT of a bracket whose
+entry never triggered (or any bracket not yet transmitted) may be cancelled
+at EOD; working children are sacred. Overnight-gap handling: a gap beyond
+the stop becomes a market exit at next open only if the stop order did not
+already fire — IB natively holds GTC stops through the close, so no extra
+logic; gap-through-target locks the MOC-equivalent gain at next open.*
 - [ ] Task 22.1: `ibkr_client.py` — connect TWS Paper 7497; stream 5s
   real-time bars + tick data for watchlist tickers ONLY; reconnect watchdog
   (exponential backoff 1s -> 60s, resubscribe on reconnect, Telegram notice on
@@ -293,11 +310,17 @@ per Rules.md, ask the user before installing.*
   — (1) breakout: bar high > squeeze_high (from JSON) or 55-period intraday
   high; (2) pocket pivot: projected session volume > max_down_vol_10d (carried
   in the JSON from Task 20.3); (3) RVOL >= 1.8 via a time-of-day volume curve
-  from 20 prior sessions (loaded once at open). Edges: < 30 min to close ->
-  skip (no trade time); gap-open above squeeze_high at 16:30 -> skip gaps +
+  from 20 prior sessions (loaded once at open). Edges: existing OPEN position
+  in the ticker (swing carry from a prior day — check trades.db/IB first) ->
+  NO new signal even on a fresh breakout (pyramiding is out of scope);
+  gap-open above squeeze_high at 16:30 -> skip gaps +
   log (configurable pullback-reclaim); halted (no bars 10 min) -> timeout +
-  unsubscribe; forming bar NEVER evaluated. Verify: replay pytest — clean
-  breakout + RVOL 2.2 + pocket -> fires; RVOL 1.3 -> no; late-day breakout ->
+  unsubscribe; forming bar NEVER evaluated. NOTE: the "< 30 min to close"
+  skip is REMOVED — swing entries are intentionally allowed into the close
+  (GTC children carry the position overnight); last-10-min entries are still
+  skipped (spread/slippage at the bell). Verify: replay pytest — clean
+  breakout + RVOL 2.2 + pocket -> fires; RVOL 1.3 -> no; open swing position
+  in ticker -> suppressed even on fresh breakout; breakout in final 10 min ->
   suppressed; double breakout same session -> one signal (DB dedup);
   hand-computed RVOL cross-check.
 - [ ] Task 22.3: `risk_engine.py` (pure): shares = floor(equity*0.01 /
@@ -313,31 +336,45 @@ per Rules.md, ask the user before installing.*
   same ticker while PENDING -> DB unique constraint rejects. Verify: live
   paper trigger -> Telegram numbers match risk_engine; Approve < TTL -> stub
   "would place"; TTL expiry -> EXPIRED.
-- [ ] Task 22.5: Atomic IBKR bracket via `ib_insync`: OCA group
+- [ ] Task 22.5: Atomic IBKR bracket via `ib_insync`, SWING/GTC: OCA group
   `OCA_{ticker}_{ts}`, parent BUY marketable LIMIT at breakout +0.1% cap
-  (transmit=False), child1 SELL STOP at stop_price (transmit=False), child2
-  SELL LIMIT at target (transmit=True) — the single transmit=True child
-  activates all three. Persist all 3 order ids; orderStatusEvent -> EXECUTED +
-  Telegram fill confirm; EOD: cancel unfilled brackets (no GTC) + report.
-  Edges: partial fill -> OCA proportional handling, log; rejection (buying
+  (transmit=False, tif='GTC'), child1 SELL STOP at stop_price (transmit=False,
+  tif='GTC'), child2 SELL LIMIT at target (transmit=True, tif='GTC') — the
+  single transmit=True child activates all three, and GTC keeps the working
+  stop/target alive across sessions until one fills (NO EOD cancel of working
+  children — only an unfilled parent / untransmitted bracket may be cancelled
+  at EOD). Persist all 3 order ids; orderStatusEvent -> EXECUTED +
+  Telegram fill confirm. Edges: partial fill -> OCA proportional handling, log; rejection (buying
   power) -> orderStatus Cancelled -> state REJECTED + Telegram; disconnect
   mid-place -> on reconnect reconcile `ib.openTrades()` vs DB BEFORE ever
   re-placing (idempotency guard). Verify: TWS paper — 3 linked orders visible,
   one OCA id; parent fill -> stop+target live, sibling cancelled on one fill;
   reject path leaves zero orders; kill TWS between parent and child ->
   reconcile detects the dangling parent.
-- [ ] Task 22.6: Trade outcome tracking for the profitability gate (Phase 24):
-  on child fill (stop or target) record exit_price, exit_time, pnl_r in
-  trades.db; daily Telegram P&L summary. Verify: forced stop-hit and target-hit
-  paper trades -> pnl_r = -1.0 / +2.5 recorded.
+- [ ] Task 22.6: Swing position reconciliation + trade outcome tracking (Phase
+  24 gate input): every run starts by reconciling trades.db vs IB open
+  positions/orders (swing carry from prior days) — a ticker with an EXECUTED/
+  OPEN position or a working GTC stop/target suppresses new signals (22.2),
+  orphans (IB position with no DB row — e.g. crash between fill and write)
+  are re-logged or flagged loudly, never duplicated. On child fill (stop or
+  target, any session) record exit_price, exit_time, pnl_r in trades.db;
+  daily Telegram P&L summary (open swing positions listed with unrealized
+  R, closed trades with realized pnl_r). Verify: crash-between-fill-and-write
+  -> orphan detected + re-logged on next start; forced stop-hit and target-hit
+  paper trades -> pnl_r = -1.0 / +2.5 recorded; summary lists carry + closed.
 
 ## Phase 23: Orchestration, Scheduling & E2E Paper Test [Milestone 11]
-- [ ] Task 23.1: `service_b.py` entrypoint: wait until 16:25 IDT; load
+- [ ] Task 23.1: `service_b.py` entrypoint (SWING — no EOD flatten):
+  reconcile trades.db vs IB on start (22.6: pick up GTC working orders + open
+  swing positions from prior days); wait until 16:25 IDT; load
   `watchlist_latest.json` (abort + Telegram alert if stale > 20h); connect
-  IBKR; warm the RVOL curve; trigger loop until close-5min; EOD cancel/flatten;
-  daily summary -> DB + Telegram; exit. `--no-orders` dry-run flag. Verify:
+  IBKR; warm the RVOL curve; trigger loop until close-5min; at close: cancel
+  ONLY unfilled parents / untransmitted brackets, NEVER touch working GTC
+  stop/target children or open swing positions; daily summary (carry +
+  closed) -> DB + Telegram; exit. `--no-orders` dry-run flag. Verify:
   one full session dry-run on live paper data: triggers fire, ZERO orders
-  placed, summary message correct.
+  placed, summary message correct; live EOD check: open swing position still
+  live with GTC children intact after close.
 - [ ] Task 23.2: Scheduler wiring — 15:00 IDT Service A, 16:25 IDT Service B.
   Windows-first: two Task Scheduler tasks (venv python; pythonw + the existing
   `Start Stocks Analyzer.vbs` pattern for no console) — RECOMMENDED; alt:
@@ -348,13 +385,17 @@ per Rules.md, ask the user before installing.*
   never re-places. Verify: force-run both tasks early (14:00) -> A runs, B
   refuses (not yet 16:25 / no session); holiday date in a test calendar ->
   both no-op.
-- [ ] Task 23.3: End-to-end paper dress rehearsal: 15:00 screener -> JSON +
-  Telegram digest -> 16:25 Service B -> synthetic trigger (test override:
-  breakout threshold 1% BELOW market) -> Telegram approval -> Approve -> real
-  paper fill -> stop/target live -> EOD flatten report. Checklist: JSON rank
-  order == RS; alert has 2 buttons; approve < TTL fills in TWS; DB shows
-  EXECUTED with correct order ids; OCA sibling cancel on fill; EOD summary
-  reconciles DB vs `ib.fills()`; next-day rerun with zero state leakage.
+- [ ] Task 23.3: End-to-end paper dress rehearsal (SWING): 15:00 screener ->
+  JSON + Telegram digest -> 16:25 Service B -> synthetic trigger (test
+  override: breakout threshold 1% BELOW market) -> Telegram approval ->
+  Approve -> real paper fill -> GTC stop/target live -> hold overnight ->
+  next-day verify position + GTC children survived the close untouched.
+  Checklist: JSON rank order == RS; alert has 2 buttons; approve < TTL fills
+  in TWS; DB shows EXECUTED with correct order ids; OCA sibling cancel on
+  fill; position present next morning with working stop/target (NOT
+  flattened); EOD summary reconciles DB vs `ib.fills()` + lists carry;
+  next-day rerun with zero state leakage (no duplicate signal on carried
+  ticker — 22.2/22.6).
 - [ ] Task 23.4: Runbook & config freeze: update `Rules.md` (geometric disabled
   by design; MCP-only data rule intact), README two-service architecture
   diagram, `.env.example` all new vars, pin ib_insync in requirements.txt.
@@ -366,15 +407,28 @@ per Rules.md, ask the user before installing.*
   `TRADE_MODE=AUTO` (no Telegram wait; the approval message is still sent as an
   FYI log). PROFITABILITY GATE before enabling: >= 20 paper trades, win rate
   >= 40%, mean pnl_r > 0, max 3-day drawdown <= 8R — asserted by a script
-  reading trades.db; AUTO mode refuses to start until the gate passes. Edges:
+  reading trades.db; AUTO mode refuses to start until the gate passes.
+  SWING-NOTE: the gate must be evaluated on CLOSED swing trades (realized
+  pnl_r), not open carry — open positions report unrealized R for info only.
+  Edges:
   gate fail -> stays ASK + Telegram "not ready for auto". Verify: gate script
   on seeded synthetic trades; TRADE_MODE=AUTO end-to-end paper: signal ->
-  immediate bracket, no button press.
-- [ ] Task 24.2: Cloud plan — free tiers, decision point, pick ONE:
-  (a) RECOMMENDED Oracle Cloud Always Free VM (Ampere A1 4 OCPU/24GB RAM, free
-  forever, Ubuntu): runs IB Gateway headless (Xvfb) + Service A + Service B +
-  trades.db with the PC off; IBKR paper trading supported from a VPS; Telegram
-  unchanged. (b) Split: GitHub Actions scheduled workflow (free) for Service A
+  immediate bracket, no button press. Acknowledge that swing results take
+  weeks to mature (20 closed multi-day trades >> 20 day-trades) before
+  judging the gate.
+- [ ] Task 24.2: Cloud plan — x86 VPS for IB Gateway (ARM REJECTED), decision
+  point, pick ONE:
+  (a) RECOMMENDED: a standard x86_64 Ubuntu/Linux VPS (e.g. DigitalOcean
+  droplet, Linode, or a small Hetzner/Contabo x86 box) running IB Gateway
+  headless (Xvfb) + Service A + Service B + trades.db with the PC off. RISK
+  AVOIDED (2026-09-14 user note): do NOT use Oracle Ampere A1 ARM instances —
+  IB Gateway is a Java desktop app that historically crashes/misbehaves on
+  headless ARM Linux; x86_64 avoids the whole Java-architecture class of
+  failures. Size for ~2-4 GB RAM (Gateway + Python); paper trading supported
+  from a VPS; Telegram unchanged. Free-ish paths: Oracle Cloud x86
+  (E2/Micro, within Always-Free limits — slower but x86) or any cheap
+  monthly x86 VPS ($4-6/mo class) as the robust option.
+  (b) Split: GitHub Actions scheduled workflow (free) for Service A
   ONLY — cron is UTC-only so compute the IDT offset in-workflow (15:00 IDT =
   12:00 UTC summer / 13:00 UTC winter), runs the screener, commits
   watchlist_latest.json to the repo + sends the Telegram digest; Service B
@@ -384,12 +438,19 @@ per Rules.md, ask the user before installing.*
   tz-aware code; VPS reboot -> systemd Restart=always + startup reconcile
   (Task 22.5). Verify: trial — install Gateway on the VM, 10-min ib_insync
   session + live watchlist fetch from the VM.
-- [ ] Task 24.3: Deployment hardening: systemd (or Docker) units for Gateway +
+- [ ] Task 24.3: Deployment hardening (SWING-AWARE): systemd (or Docker) units
+  for Gateway +
   service_a.timer + service_b.service; secrets via env file chmod 600; logs ->
   files + Telegram error channel; disk watchdog; daily trades.db backup.
-  Verify: reboot the VM -> all units recover; simulate the Gateway nightly
-  reset -> watchdog reconnects (Task 22.1) and the next session is green.
+  Gateway-nightly-reset and VPS-reboot recovery MUST re-attach to (never
+  flatten, never duplicate) the working GTC stop/target children and open
+  swing positions — reconcile-first (22.6) on every start. Verify: reboot the
+  VM -> all units recover with carry intact; simulate the Gateway nightly
+  reset -> watchdog reconnects (Task 22.1) and the next session is green with
+  GTC children still working.
 - [ ] Task 24.4: Ops runbook v2: fresh-VM setup walkthrough (Gateway install,
   certificates, tz, units), failback-to-local procedure (same .env, host =
-  TWS machine), monitoring checklist. Verify: YOU complete the fresh-VM
+  TWS machine), monitoring checklist — including the swing carryover checks
+  (next-morning: open positions + GTC children present; orphan scan clean).
+  Verify: YOU complete the fresh-VM
   walkthrough end-to-end without Cline help.
