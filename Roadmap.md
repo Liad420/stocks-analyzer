@@ -189,13 +189,22 @@ with the PC off (Phases 21.4 + 24).
   top-5 by mcap NVDA/AAPL/GOOGL/GOOG/MSFT; caps exercised via env overrides
   (UNIVERSE_CAP=100 -> capped=True, MAX_STAGE2=50); gotcha found+fixed: never
   select 'ticker' — the lib auto-prepends it (duplicate column).)
-- [ ] Task 19.4: `history_service.py` — batch daily OHLCV (>= 260 bars) for
+- [x] Task 19.4: `history_service.py` — batch daily OHLCV (>= 260 bars) for
   Stage-1 survivors + SPY via the existing MCP `fetch_histories_sync` path,
   concurrent (MAX_CONCURRENT=6), in-process SPY cache. Edges: < 260 bars (recent
   IPO) -> drop + log; MCP failure -> 2x backoff retry then drop; date
   misalignment stock/SPY -> inner-join, require >= 200 common bars. Verify: 10
   tickers + SPY -> each frame >= 260 rows and latest close within 0.5% of the
-  scanner close column (staleness guard); 50 tickers < 3 min wall clock.
+  scanner close column (staleness guard); 50 tickers < 3 min wall clock. (Done
+  2026-09-14: module reuses bulk_scanner._server_params/fetch_daily_history —
+  one MCP session, semaphore + 20-chunks (run_scan shape); period="2y" for
+  the 252d Mansfield warmup; SPY fetch failure raises loudly (load-bearing
+  for Task 20.2). Verified: 10+SPY -> 9 kept/SPC dropped (64 bars, IPO rule),
+  50+SPY -> 49 kept in 23.2s; all frames >= 260 bars, >= 200 common with SPY
+  (504-506 bars). Staleness refinement: scanner quote is LIVE vs newest bar
+  yesterday/Friday (e.g. GOOGL 349.33 vs 347.75 over a weekend = skew, not
+  staleness — reproduces via the raw MCP path) -> guard is now
+  is_truly_stale() = pct > 0.5% AND last bar > 3d old; pure fns unit-checked.)
 
 ## Phase 20: Service A — Daily Funnel Screener (15:00 IDT) [Milestone 8]
 - [ ] Task 20.1: Stage 1 macro filter (pure fn over scanner columns): price >=
