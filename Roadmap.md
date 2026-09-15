@@ -2,7 +2,7 @@
 
 *Instructions for Cline: Follow these phases sequentially. Mark tasks with `[x]` when completed and tested. Pause and ask the user for confirmation before starting a new Phase.*
 
-*Last updated 2026-09-15 — Phase 20 (Service A daily funnel) COMPLETE incl. Task 20.5 local strategy validation (`backtest.py`: self-tested + E2E-verified live — 15 tickers -> 19 signals -> 3 closed trades, 3371 audited gate decisions). NEXT UP: Phase 21 Task 21.1 (`trade_store.py` + `trades.db`). Phases 25–26 appended (Web Analytics Dashboard + Service C Intraday Future Extension) + Task 22.7 swing SL updater + Task 26.4 intraday trailing engine + Task 22.8 Risk Engine upgrades (cash-reserve rule: max 80% exposure / 20% cash floor + Sector Limit Rule: max 3 active trades per sector) + Task 26.5 Interactive Parameter Tuner (slider-driven backtest re-runs); Task 19.3 scanner columns extended with `sector` to feed the sector cap. Package status noted per phase — ask the user before installing anything new (per Rules.md).*
+*Last updated 2026-09-15 — Phase 20 (Service A daily funnel) COMPLETE incl. Task 20.5 local strategy validation (`backtest.py`: self-tested + E2E-verified live — 15 tickers -> 19 signals -> 3 closed trades, 3371 audited gate decisions). PHASE 21 STARTED: Task 21.1 done (`trade_store.py` + `trades.db`: partial-unique live-trade index, validated state machine, TTL sweeper, orphan-APPROVED recovery, 2-process 200-op stress green). NEXT UP: Phase 21 Task 21.2 (`notifier.send_trade_approval` — inline Approve/Reject keyboard). Phases 25–26 appended (Web Analytics Dashboard + Service C Intraday Future Extension) + Task 22.7 swing SL updater + Task 26.4 intraday trailing engine + Task 22.8 Risk Engine upgrades (cash-reserve rule: max 80% exposure / 20% cash floor + Sector Limit Rule: max 3 active trades per sector) + Task 26.5 Interactive Parameter Tuner (slider-driven backtest re-runs); Task 19.3 scanner columns extended with `sector` to feed the sector cap. Package status noted per phase — ask the user before installing anything new (per Rules.md).*
 
 ## Phase 1: Foundation & Safe State
 - [x] Task 1.1: Create/verify `.gitignore` (ensure `.env`, `*.db`, `__pycache__/`, `charts/` are ignored). ✅ Done & committed with the roadmap initialization.
@@ -372,7 +372,7 @@ with the PC off (Phases 21.4 + 24).
   (-1R) at 1% risk.
 
 ## Phase 21: Telegram Interactive Approval + trades.db [Milestone 9]
-- [ ] Task 21.1: `trade_store.py` + `trades.db` (separate from
+- [x] Task 21.1: `trade_store.py` + `trades.db` (separate from
   scanner_results.db): trades(id, trade_date, ticker, signal_id, state
   PENDING|APPROVED|REJECTED|EXECUTED|EXPIRED, breakout_price, stop_price,
   target_price, shares, rvol, message_id, created_at, decided_at, expires_at,
@@ -383,6 +383,35 @@ with the PC off (Phases 21.4 + 24).
   EXPIRED + Telegram notice. Verify: pytest — duplicate insert rejected;
   illegal transitions rejected; 2-process 200-op stress with no 'database is
   locked'.
+  ✅ Done & self-tested 2026-09-15: `trade_store.py` (stdlib sqlite3 only;
+  self-check = `venv python trade_store.py`; startup recovery =
+  `python trade_store.py --recover`; standalone stress =
+  `python trade_store.py --stress 100`). Schema = the roadmap's 19 columns
+  (roadmap list + `sector`, which Task 22.8's sector cap reads) with a CHECK
+  on state; indexes `ux_trades_live_ticker_day` (PARTIAL UNIQUE on
+  (ticker, trade_date) WHERE state IN PENDING/APPROVED/EXECUTED AND
+  exit_price IS NULL), `ix_trades_ticker_state`,
+  `ix_trades_state_expires`. Verified live on the real db: all 19 columns,
+  `journal_mode=wal`, `ux_trades_live_ticker_day` unique=1 partial=1.
+  State machine PENDING -> APPROVED|REJECTED|EXPIRED, APPROVED ->
+  EXECUTED|EXPIRED, EXECUTED/REJECTED/EXPIRED terminal; `decided_at` stamped
+  the moment a PENDING row is decided; illegal moves raise IllegalTransition,
+  unknown ids TradeNotFound, unknown columns TradeStoreError (nothing
+  half-written — asserted). Concurrency = WAL + busy_timeout + a module lock,
+  one connection per call. Task 22.x hooks: `open_position(ticker)` (22.2
+  carry / no-pyramiding), `active_trades()` (22.8 exposure + sector caps),
+  `record_exit()` (22.6 / Phase 24 gate), `pending_for_message()` (21.3 edit
+  path), `sweep_expired()` (21.3's 30s sweeper). Asserted: duplicate live
+  insert rejected then ALLOWED once the row is dead (expired/rejected) or
+  closed, other ticker / other session unaffected; every legal + illegal
+  transition; TTL 180s default + sweeper expiry with ONE batch notice and no
+  notice when nothing is due; orphan APPROVED -> EXPIRED + ONE notice naming
+  the ticker, PENDING untouched (sweeper's job), and a FAILED notice never
+  rolls back the recovery; notice callables are injectable so the whole
+  self-check is offline. 2-PROCESS STRESS: 200 ops (2 workers x 100
+  create/approve/execute/expire + interleaved reads) -> 200 rows, exact
+  per-state counts, no 'database is locked', no traceback, journal=wal,
+  exit codes [0, 0].
 - [ ] Task 21.2: `notifier.send_trade_approval(signal)` — sendMessage with
   inline keyboard [✅ Approve]|[❌ Reject] (plain requests, no
   python-telegram-bot); text = ticker, breakout px, RVOL, stop, 2.5R target,
