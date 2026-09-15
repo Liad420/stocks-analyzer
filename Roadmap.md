@@ -2,7 +2,7 @@
 
 *Instructions for Cline: Follow these phases sequentially. Mark tasks with `[x]` when completed and tested. Pause and ask the user for confirmation before starting a new Phase.*
 
-*Last updated 2026-09-14 — Phase 20 (Service A daily funnel) COMPLETE & E2E-verified live; Phases 25–26 appended (Web Analytics Dashboard + Service C Intraday Future Extension) + Task 22.7 swing SL updater + Task 26.4 intraday trailing engine. Package status noted per phase — ask the user before installing anything new (per Rules.md).*
+*Last updated 2026-09-15 — Phase 20 (Service A daily funnel) COMPLETE incl. Task 20.5 local strategy validation (`backtest.py`: self-tested + E2E-verified live — 15 tickers -> 19 signals -> 3 closed trades, 3371 audited gate decisions). NEXT UP: Phase 21 Task 21.1 (`trade_store.py` + `trades.db`). Phases 25–26 appended (Web Analytics Dashboard + Service C Intraday Future Extension) + Task 22.7 swing SL updater + Task 26.4 intraday trailing engine + Task 22.8 Risk Engine upgrades (cash-reserve rule: max 80% exposure / 20% cash floor + Sector Limit Rule: max 3 active trades per sector) + Task 26.5 Interactive Parameter Tuner (slider-driven backtest re-runs); Task 19.3 scanner columns extended with `sector` to feed the sector cap. Package status noted per phase — ask the user before installing anything new (per Rules.md).*
 
 ## Phase 1: Foundation & Safe State
 - [x] Task 1.1: Create/verify `.gitignore` (ensure `.env`, `*.db`, `__pycache__/`, `charts/` are ignored). ✅ Done & committed with the roadmap initialization.
@@ -170,7 +170,10 @@ with the PC off (Phases 21.4 + 24).
   DEVELOPING through the same call site, charts + DB logging intact.)
 - [x] Task 19.3: `scanner_query.py` — full-US-universe TradingView Scanner
   query through the MCP boundary (tradingview-screener lib as fallback):
-  columns close, marketcap, volume + 50d avg vol, SMA50/150/200, ADX, +DI/-DI,
+  columns close, marketcap, sector (ADDED 2026-09-15 — required downstream by
+  the Task 22.8 Sector Limit Rule; every watchlist JSON row must carry its
+  sector so the Risk Engine can enforce the per-sector cap), volume + 50d avg
+  vol, SMA50/150/200, ADX, +DI/-DI,
   52w high/low, earnings date. Env: SCREENER_MIN_PRICE=15,
   SCREENER_MIN_MCAP=1e9, SCREENER_MIN_VOL_50D=1_000_000. Edges: >1500 rows ->
   sort by mcap, cap top 400 for Stage 2; column drift -> fail loudly (never
@@ -304,6 +307,69 @@ with the PC off (Phases 21.4 + 24).
   Live 2026-09-14: the real `watchlist_latest.json` (4 rows, NTRA/SNOW/NTAP/
   HUM) sent through the digest path + the alert/digest/HTML smoke tests —
   the digest is now generated FROM THE FILE on disk, never from memory.
+- 2026-09-15 addendum — unattended-run safety nets in `service_a.run_daily` (no
+  new task number; `run_daily` is now the guard shell around the pipeline body
+  `_run_pipeline`): (a) US-SESSION GUARD (`SERVICE_A_SESSION_GUARD`, default
+  on) — a weekend ET date skips the whole run with ONE Telegram notice: no
+  fetch, no digest, no file write, so Service B can never be handed a
+  watchlist that looks fresh on a day the market never traded (ET date via
+  zoneinfo, fixed -4h fallback when tzdata is absent; US holidays deliberately
+  left to the scheduler, Task 23.2 — one calendar, not two half-calendars);
+  (b) CRASH NOTICE — any unexpected failure sends "Service A run failed:
+  <type>: <msg>" to Telegram (the scheduler only ever sees an exit code) and
+  is then re-raised. Verified 2026-09-15 (self-test green): weekend run ->
+  skipped=True, exactly ONE message, zero fetches, zero digest, NO file
+  written; guard off -> normal run + file written; crash -> notice, then
+  RuntimeError propagates.
+- [x] Task 20.5: Local Strategy Validation (`backtest.py` — headless, added
+  immediately after Service A is complete): a Python script that runs the
+  strategy (Stage-1 macro gates + Stage-2 precision + breakout/stop/target
+  rules) on the historically fetched OHLCV data (the same MCP-fetched 2y
+  frames Service A already uses — NO new data source). CRUCIAL FEATURE —
+  Trade Rationale Logging: the script must print the exact reason for every
+  skipped or taken trade (e.g., "Rejected: ADX is 15", "Accepted: RS Score
+  95", "Rejected: SPY below SMA50 regime gate") so every gate decision is
+  auditable line-by-line. Output: equity curve, win rate, pnl_r
+  distribution, max drawdown + the full rationale log. Verify: hand-audit 10
+  consecutive decisions against their printed reasons; synthetic fixtures
+  where each gate fires its exact rejection string.
+  ✅ Done & self-tested 2026-09-15: `backtest.py` (self-check = `python
+  backtest.py`, live = `--live [--tickers A,B|--limit N] [--warmup/--step/
+  --capital/--risk/--max-hold] [--quiet] [--verbose] [--json PATH]`).
+  Reuses the LIVE gates unchanged: SPY regime gate ->
+  `stage1_filter.filter_row` (row rebuilt per bar by `build_row` from the 2y
+  bars — ADX/+DI/-DI straight out of `adx_dmi_gate.metrics`, SMA/52w/avg-vol
+  pandas; slope series from `service_a.sma200_series`) ->
+  `stage2_precision.stage2_evaluate` -> `replay` (breakout = next session high
+  > `squeeze_high`, gap-open skipped, stop = entry-1.5*ATR14, target = +2.5R,
+  one position per ticker, stop-first on an ambiguous bar, optional time exit
+  BACKTEST_MAX_HOLD_DAYS=60 / 0 = hold to end), so every rationale line is the
+  gate's OWN reason string. Report: funnel counts, win rate, avg/total R,
+  expectancy, R distribution, max drawdown, sampled equity curve (1% risk
+  compounded in exit order), rejection histogram by reason + the full
+  line-by-line rationale log; `--json` writes the machine-readable report.
+  Known ceilings (marked in code): market_cap is today's value on every bar +
+  the universe is today's top-mcap list (survivorship/look-ahead is inherent);
+  the earnings gate is a no-op exactly as live (upstream all-null); no
+  concurrent-notional/share-rounding model (risk_engine.py owns sizing);
+  O(n^2) per-bar indicator re-evaluation. Verified offline: each Stage-1
+  gate's exact rejection string, Stage-2 reason text, ACCEPTED-line numbers vs
+  a fresh verdict, all 10 trade-rule vectors (target/stop/ambiguous/gap/no
+  breakout/last bar/unusable ATR/time exit/hold-to-end/pyramiding), metrics
+  math vs hand-computed equity+drawdown, `_reject_hist` both line shapes, and
+  an integration pass that re-derives EVERY stage-1 rejection verbatim from
+  the bars (>= 10 audited decisions) — all green.
+  ✅ E2E LIVE 2026-09-15: `--live --tickers AAPL,NVDA` -> 483 decisions
+  (482 rejected / 1 accepted), 0 trades (the single NVDA signal expired
+  without a trade-through — reported honestly, no edge claim); `--live --limit
+  15` -> 15 requested / 14 kept (SPCX dropped, 65 bars), 19 signals -> 3
+  closed trades (1W/2L, avg R +0.17, total R +0.50, equity 100,000 -> 100,460,
+  max DD 1.00%, 3371 audited decisions + 518 distinct rejection reasons).
+  Hand-audit of the live trades matches the printed lines exactly: AVGO entry
+  435.32 / ATR14 14.7403 -> stop 413.21 = 435.32-1.5*ATR, target 490.60 =
+  entry+2.5*22.11; LLY 1165.29 / ATR14 34.3582 -> stop 1113.75, target
+  1294.14; equity 100,000 -> 99,000 (-1R) -> 101,475 (+2.5R) -> 100,460
+  (-1R) at 1% risk.
 
 ## Phase 21: Telegram Interactive Approval + trades.db [Milestone 9]
 - [ ] Task 21.1: `trade_store.py` + `trades.db` (separate from
@@ -419,7 +485,36 @@ logic; gap-through-target locks the MOC-equivalent gain at next open.*
   -> orphan detected + re-logged on next start; forced stop-hit and target-hit
   paper trades -> pnl_r = -1.0 / +2.5 recorded; summary lists carry + closed.
 - [ ] Task 22.7: Swing stop-loss updater (`trail_manager.py`, GTC modify-only): breakeven mover + profit lock for Service B. On completed 15m bar (multi-day aware, runs every session for open swing carry): at +1R unrealized -> modify the working GTC STOP child to entry (+ commission buffer, never below entry); at +2R -> modify STOP to +1R lock (entry + 1x initial risk). Rules: SL only ever moves UP (never down/wider); modify via `ib.modifyStop()` on the live GTC child — never cancel/replace the bracket, never touch the GTC target; every move logged to trades.db (stop_history) + Telegram ("AAPL SL 180.20 -> 185.10 breakeven @ +1R"). Crash-safe: recompute desired SL from DB entry/stop + current price on every start (no in-memory state). Does NOT apply Chandelier/ATR trailing yet (too tight for overnight wiggle room — future upgrade). Verify: paper — force +1R -> STOP repriced to breakeven, GTC target untouched, OCA link intact; force +2R -> STOP at +1R lock; pullback after breakeven exits ~0R (scratch) not -1R; kill/restart mid-trail -> recompute + resume with no duplicate modifies.
+- [ ] Task 22.8: Risk Engine Upgrades — Cash Reserve Rule: max 80% TOTAL
+  portfolio exposure, ensuring 20% of the account is always held in cash.
+  Extends `risk_engine.py` (Task 22.3): before sizing any new trade, compute
+  the committed notional from open swing positions + working GTC brackets +
+  PENDING approvals in trades.db; if (committed + new notional) would exceed
+  80% of account equity -> refuse the trade via the existing shares==0
+  discard+reason path. The 20% cash floor is absolute — also re-checked at
+  reconcile time (22.6) so partial fills can never silently breach it.
+  Edges: equity fetch fail -> refuse (never guess); concurrent approvals ->
+  committed notional recomputed at approve-time, not trigger-time. Verify:
+  exact vectors — 100k equity with 85k committed -> new trade refused with
+  a "cash reserve" reason; 100k with 70k committed -> shares sized so total
+  notional <= 80k; partial-fill re-reconcile cannot push exposure past 80%.
+  Sector Limit Rule (ADDED 2026-09-15 — limit = 3 per sector for now):
+  before sizing a new trade, the risk engine reads the `sector` field
+  (fetched per Task 19.3 and carried through watchlist_latest.json) and
+  counts the ACTIVE trades in that sector across trades.db — open swing
+  positions + working GTC brackets + PENDING approvals. If the count is
+  already at the limit (3), the new trade is DISCARDED with the exact reason
+  "Sector limit reached." (e.g., 3 active Technology trades -> any new
+  Technology signal refused, even if cash-reserve passes). Limit is
+  env-configurable (SECTOR_LIMIT=3 default). Edges: sector missing/unknown on
+  the candidate or a DB row -> count it in an "unclassified" bucket that is
+  also capped (never silently bypass); both rules checked BEFORE share
+  sizing — cash reserve first, then sector. Verify: exact vectors — 2
+  Technology open + 1 Technology PENDING -> 4th Technology signal discarded
+  with "Sector limit reached."; 2 active -> 3rd allowed; SECTOR_LIMIT=1 env
+  tightens to first-only; mixed unknown-sector rows still enforced.
 
+## Phase 23: Orchestration, Scheduling & E2E Paper Test [Milestone 11]
 ## Phase 23: Orchestration, Scheduling & E2E Paper Test [Milestone 11]
 - [ ] Task 23.1: `service_b.py` entrypoint (SWING — no EOD flatten):
   reconcile trades.db vs IB on start (22.6: pick up GTC working orders + open
@@ -522,3 +617,16 @@ logic; gap-through-target locks the MOC-equivalent gain at next open.*
 - [ ] Task 26.2: Dual Order-Management Approaches. Implement two strictly separated exit paths: (1) Swing (Service B): GTC bracket — parent + GTC STOP + GTC LIMIT target that survive overnight, NEVER flattened at EOD (only unfilled parents may be cancelled); (2) Intraday (Service C): DAY-only bracket — tight VWAP/EMA trailing stops, maximum holding times, and a hard "Flatten at End of Day" (EOD) function strictly for Service C trades to avoid overnight gap risks (PDT 3-in-5 rule eliminated June 2026 — no day-trade counter needed). Enforced by `service` tag / order TIF so B never flattens swing carry and C never touches B's GTC children.
 - [ ] Task 26.3: Strategy Allocation. Split account risk seamlessly (e.g., 0.75% allocated to Swing setups, 0.25% allocated to Intraday setups).
 - [ ] Task 26.4: Intraday trailing engine (Service C, DAY-only). Tight `trail_manager` mode strictly for intraday: VWAP/EMA (e.g., 9-EMA) trailing stop updated on fast bars, plus a max-holding-time stop (e.g., 60 min) and the hard EOD flatten from Task 26.2. DAY TIF only — nothing ever becomes GTC, nothing carries overnight. Verify: paper — winner trails up tick-by-tick, loser exits at tight stop, any open C position flattened by 22:55 IDT, B swing carry untouched.
+- [ ] Task 26.5: Interactive Parameter Tuner (added to the end of the
+  project; extends the Phase 25 Streamlit dashboard): a visual UI tab with
+  strategy sliders — ADX threshold, ATR stop multiplier, Profit Target
+  R-multiple (plus RS / RVOL / squeeze thresholds as wired) — that re-runs
+  `backtest.py` (Task 20.5) headlessly on the historical OHLCV on every
+  slider change and instantly updates the equity curve graph (and the trade
+  rationale log from 20.5) in the tab. Runs fully offline against the cached
+  history; never touches trades.db or the live services (Service A/B/C
+  untouched while tuning). Verify: move the ADX slider 20 -> 25 -> backtest
+  re-runs and the equity curve redraws with the new trade count; the
+  rationale log reflects the new threshold ("Rejected: ADX is 23" appears at
+  threshold 25); stop-multiplier slider changes the SL price shown on
+  rejected/taken trades accordingly.
