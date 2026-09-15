@@ -2,7 +2,7 @@
 
 *Instructions for Cline: Follow these phases sequentially. Mark tasks with `[x]` when completed and tested. Pause and ask the user for confirmation before starting a new Phase.*
 
-*Last updated 2026-09-15 - Phase 20 (Service A daily funnel) COMPLETE incl. Task 20.5 local strategy validation + Task 20.6 year-selectable windows. Task 20.6 (`backtest.py`): `--year/--years/--from/--to/--span` slice ONE wide MCP/Yahoo fetch (2y default, auto 20y when a window is asked; 30y reaches 1996) into any calendar window, with each window keeping FULL prior history for SMA200/RS/ATR; `verify_span()` aborts with remediation text instead of slicing a silently downgraded 1y; the report now lists TRADES TAKEN, SIGNALS REJECTED BEFORE ENTRY (grouped + per-signal reason) and a PER-TICKER FUNNEL, all also structured in the JSON (trades_detail / trades_rejected / per_ticker / windows) for the dashboard. DATA PROVENANCE: bars come from the local tradingview-mcp server (`daily_price_history` -> Yahoo chart API `query1.finance.yahoo.com/v8/finance/chart`, split-adjusted daily OHLCV) - the same MCP boundary Services A/B use - while the ticker universe and the market_cap/close/avg-volume snapshot come from the TradingView screener (`scanner_query.query_stage1_universe`), so today's mcap rides on every historical bar (survivorship/look-ahead ceiling, documented in the module docstring; upgrade path = point-in-time mcap feed). PHASE 21 RE-SCOPED (user decision 2026-09-15): autonomous-first execution - the bot places the bracket itself and Telegram alerts are INFORMATIONAL and detailed (why this entry / why this stop / why this target / why the stop moved), selected by `EXECUTION_MODE=auto|manual` (manual keeps the Task 21.1-21.4 Approve/Reject path and the same audited state machine). New: Task 21.5 (trailing-SL notifications) + Task 21.6 (minimal read-only `dashboard.py` on stdlib http.server + the already-installed plotly, reading `backtest_report*.json` + `trades.db`, pulled ahead of Phase 25 - which stays the fuller Streamlit version and needs the `streamlit` dep; ask before installing). NEXT UP: Task 21.2 (`trade_rationale.py` - the why-block behind every entry, stop, target and trail move).*
+*Last updated 2026-09-15 - Task 20.5/20.6 done (backtest with year windows + taken/rejected reporting), Task 20.7 opened (signal-frequency calibration with measured numbers), Task 21.6 BUILT (`dashboard.py` Streamlit control screen: backtest explorer + live trades + Manager with every knob, presets and screen settings; streamlit==1.64.0 added with the user's OK). PHASE 21 RE-SCOPED to autonomous-first execution (informational rich alerts, why entry/stop/target, trailing-SL notices) behind `EXECUTION_MODE=auto|manual`, with new Task 21.5 (trail notifications). NEXT UP: Task 21.2 (`trade_rationale.py` - the why-block behind every entry, stop, target and trail move). Phases 25-26 unchanged (25 stays the cloud/basic-auth version of this dashboard; 26.5's parameter tuner now has a live home).*
 
 ## Phase 1: Foundation & Safe State
 - [x] Task 1.1: Create/verify `.gitignore` (ensure `.env`, `*.db`, `__pycache__/`, `charts/` are ignored). ✅ Done & committed with the roadmap initialization.
@@ -396,6 +396,28 @@ with the PC off (Phases 21.4 + 24).
   downgrade guard, whole-frame-window == unwindowed equivalence and the new sections; live E2E ran `--year 2021`
   and `--years 2020,2021,2022` against the real MCP.
 
+- [ ] Task 20.7 *(new, OPEN QUESTION for the user)*: Signal-frequency calibration. Measured on the real feed
+  2026-09-15 (8 mega-caps, 2022->now, using the same `ttm_squeeze` the live funnel calls):
+  * squeeze is ON on 12.1% of bars, and while it is ON the breakout level (bb_upper) sits a MEDIAN 3.2% above the
+    close (p25 1.3%, p75 5.3%);
+  * a session HIGH beats the previous close by >=1% in 55.6% of sessions, >=2% in 32.3%, >=3% in 17.7%, >=5% in 5.9%
+    (median up-move 1.20%);
+  * so P(a gate-passed signal fills on the next session) is ~10-15%. With only 4-6 signals a year from 6-15 mega-cap
+    names, ZERO trades in a year is statistically NORMAL, not a bug: 2021 = 4 signals/0 fills, 2023 = 1/0,
+    2024 = 11 signals/1 fill (+2.50R), and the earlier 2y/15-name E2E was 19 signals/3 fills (16%, same ballpark).
+  Root causes to weigh (every one of them is now a knob in the Manager screen):
+  (1) "squeeze ON" is the TTM containment test (BB inside KC) and that test is ATR-scaled, so a violent name can be
+      "in a squeeze" with a 15%-wide coil - NVDA 2021-12-03 had bbU 33.54 < kcU 33.57 with the level 9.3% above the
+      close, i.e. unreachable in one session (`BACKTEST_MAX_COIL_PCT` now caps coil width);
+  (2) the trigger window is ONE session (`BACKTEST_TRIGGER_SESSIONS=1` by default; the signal expires after the
+      next session - multi-session arming is now a knob, and the funnel re-arms on later days anyway);
+  (3) the gate mix fights itself: ADR >= 3% wants volatile movers while a tight squeeze wants contraction;
+  (4) the backtest universe is TODAY's top-mcap list, the least likely place to find fresh Stage-2 breakouts (the live
+      funnel scans the whole market first and only then ranks the top 10-15, so live breadth is much wider than any
+      `--limit 6`/`--limit 15` sample).
+  Next step: sweep these knobs in the Manager screen and pick defensible defaults BEFORE trusting any performance
+  number. No code change is needed to explore - the knobs exist.
+
 ## Phase 21: Autonomous Execution + Trade Explanation + trades.db [Milestone 9]
 > **Direction change (user decision).** The bot is autonomous: it places the bracket itself and Telegram alerts are
 > INFORMATIONAL and detailed - not a tap-to-approve gate. `EXECUTION_MODE=auto|manual` (env) selects behaviour:
@@ -467,12 +489,25 @@ with the PC off (Phases 21.4 + 24).
   writes it to trades.db, so the reasoning is visible after the fact. Edges: no-op moves suppressed (min 0.1% or 0.25R
   delta); an unacked trail update is retried then reported as a WARNING, never silently dropped.
   Verify: replay a hand-built bar path through the engine and assert the exact messages + DB rows.
-- [ ] Task 21.6 *(new - pulls a minimal read-only dashboard ahead of Phase 25)*: `dashboard.py` serving
-  `127.0.0.1:8765` with NO new dependency (stdlib `http.server` + the already-installed plotly): (a) backtest windows
-  from `backtest_report*.json` - year picker + the TRADES TAKEN / SIGNALS REJECTED / PER-TICKER FUNNEL tables, (b) live
-  trades from `trades.db` opened READ-ONLY (never locks Service B), with the Task 21.2 rationale attached. No writes, no
-  order buttons. Phase 25 remains the fuller Streamlit version (needs the `streamlit` dep added - see Task 25.1).
-  Verify: renders for a 0-trade window, a missing report file (friendly message) and a 20y multi-window report.
+- [x] Task 21.6 *(new - BUILT 2026-09-15, pulls the dashboard ahead of Phase 25)*: `dashboard.py` - Streamlit
+  control screen (`streamlit==1.64.0`, added to requirements.txt with the user's explicit OK). Three views:
+  * **Backtest**: report-file picker (single window or multi-year JSON) -> metric cards, plotly equity curve,
+    TRADES TAKEN table, SIGNALS REJECTED grouped by reason + full per-signal detail, PER-TICKER FUNNEL, the
+    gate-rejection "funnel leak" bar chart, optional rationale log, per-window JSON download. The zero-trade case
+    explains itself instead of looking broken (it says a signal still needs the next session to break the coil top).
+  * **Live trades**: `trades.db` opened READ-ONLY through a `sqlite3` URI (`mode=ro`) so a live Service B write can
+    never be locked, with a state filter + counts.
+  * **Manager** (the control screen the user asked for): every `backtest.py` flag and env knob as a widget -
+    universe limit/tickers, years/single year/from-to, span, gate thresholds (ADX, ADR, price, volume, mcap,
+    Mansfield window) and the new backtest-only plan knobs (max coil width, trigger window, stop ATR multiple,
+    target R, risk %, time exit, warmup, stride); a Run button that shells out to `backtest.py --live ...` with
+    those env overrides and streams the log; the exact command + env printed for reproducibility; named presets
+    (save/load/delete); a report-file manager (list/delete); and persisted screen settings (default view, compact
+    tables, max rows, show rationale) in `dashboard_settings.json`.
+  Launch: `python -m streamlit run dashboard.py` (serves http://127.0.0.1:8765; verified 2026-09-15: `/_stcore/health`
+  -> `ok`, page -> HTTP 200). Verify: a bare-mode smoke test executed EVERY view on a real multi-window payload with
+  zero exceptions, plus assertions on the data layer (window splitting, frames, command/env building, read-only DB
+  path). Read-only by design: no writes to trades.db, no order buttons anywhere.
 
 ## Phase 22: Service B — Swing Execution Engine (16:25 IDT -> market close) [Milestone 10]
 *New dependency `ib_insync` (or the maintained `ib_async` fork as a drop-in) —

@@ -99,8 +99,17 @@ MAX_HOLD = int(os.environ.get("BACKTEST_MAX_HOLD_DAYS", "60"))
 LIMIT = int(os.environ.get("BACKTEST_LIMIT", "20"))
 SPAN = os.environ.get("BACKTEST_SPAN", "2y")            # no-window default
 WINDOW_SPAN = os.environ.get("BACKTEST_WINDOW_SPAN", "20y")   # window default
-STOP_ATR = 1.5                  # stop = entry - 1.5*ATR14   (Task 22.3)
-TARGET_R = 2.5                  # target = entry + 2.5R      (Task 22.3)
+STOP_ATR = float(os.environ.get("BACKTEST_STOP_ATR", "1.5"))
+TARGET_R = float(os.environ.get("BACKTEST_TARGET_R", "2.5"))
+# Coil-tightness cap (% of the coil top). 0 = off = historical behaviour.
+# Measured 2026-09-15 over 8 mega-caps: when ttm_squeeze says on, the
+# breakout level sits a MEDIAN 3.2% above the close (p75 5.3%) because the
+# containment test is ATR-scaled, so a violent name can be in a squeeze
+# with a 15%-wide coil. BACKTEST-ONLY: never touches the live funnel.
+MAX_COIL_WIDTH_PCT = float(os.environ.get("BACKTEST_MAX_COIL_PCT", "0"))
+# Sessions a signal stays armed for its breakout trigger. 1 = next session
+# only (the original rule). BACKTEST-ONLY knob.
+TRIGGER_SESSIONS = max(1, int(os.environ.get("BACKTEST_TRIGGER_SESSIONS", "1")))
 SMA200_WINDOW = 200             # stack + slope series (service_a owns the span)
 LOOKBACK_252 = 252              # 52-week window
 
@@ -369,6 +378,14 @@ def signals(ticker: str, frame: pd.DataFrame, spy: pd.DataFrame,
                 f"{stage2_reason(verdict)}")
             continue
         level = float(verdict["squeeze_high"])
+        _coil = (((level - float(verdict["squeeze_low"])) / level * 100.0)
+                 if verdict.get("squeeze_low") else 0.0)
+        if MAX_COIL_WIDTH_PCT and _coil > MAX_COIL_WIDTH_PCT:
+            _bump(reject_counts, f"stage2: coil too wide (> {MAX_COIL_WIDTH_PCT:g}%)")
+            say(f"{day:%Y-%m-%d} {ticker} | REJECTED: coil {_coil:.1f}% wide "
+                f"(> {MAX_COIL_WIDTH_PCT:g}%) - breakout level {level:.2f} "
+                f"is out of reach")
+            continue
         say(f"{day:%Y-%m-%d} {ticker} | ACCEPTED: RS "
             f"{verdict['mansfield_rs']:.1f}, ADR {verdict['adr_pct']:.2f}%, "
             f"squeeze on (BB {verdict['squeeze_low']:.2f}-{level:.2f}), "
@@ -378,6 +395,7 @@ def signals(ticker: str, frame: pd.DataFrame, spy: pd.DataFrame,
             "level": level, "atr14": float(verdict["atr14"]),
             "rs": float(verdict["mansfield_rs"]),
             "adr_pct": float(verdict["adr_pct"]),
+            "coil_pct": _coil,
         })
     return out
 
@@ -415,27 +433,44 @@ def replay(frame: pd.DataFrame, sigs: list, max_hold: int | None = None,
                     "(no session left to trigger)",
                     "the trigger needs the NEXT session to trade through")
             say(f"{sig['signal_date']:%Y-%m-%d} {t} | REJECTED: signal on the "
-                f"last bar â€” no session left to trigger (end of data)")
+                f"last bar - no session left to trigger (end of data)")
             continue
-        bar = frame.iloc[j]
         level = sig["level"]
-        if float(bar["open"]) > level:
+        _end = min(j + TRIGGER_SESSIONS, len(frame))
+        bar, gap_bar = None, None
+        for k in range(j, _end):
+            b = frame.iloc[k]
+            if float(b["open"]) > level:       # gap rule: never chase
+                gap_bar, bar = b, k
+                break
+            if float(b["high"]) > level:       # trigger: fill AT the level
+                bar = k
+                break
+        if gap_bar is not None:
             _reject(rejects, t, sig, "gap open above the level (skipped)",
-                    f"opened {float(bar['open']):.2f} above level {level:.2f}; "
-                    f"the trigger never chases a gap (Task 22.2)")
+                    f"opened {float(gap_bar['open']):.2f} above level "
+                    f"{level:.2f}; the trigger never chases a gap (Task 22.2)")
             say(f"{sig['signal_date']:%Y-%m-%d} {t} | REJECTED: gap open "
-                f"{float(bar['open']):.2f} above level {level:.2f} â€” skipped "
-                f"(Task 22.2 gap rule)")
+                f"{float(gap_bar['open']):.2f} above level {level:.2f}"
+                f" - skipped (Task 22.2 gap rule)")
             continue
-        if float(bar["high"]) <= level:
-            _reject(rejects, t, sig, "no breakout (signal expired)",
-                    f"next session high {float(bar['high']):.2f} <= level "
-                    f"{level:.2f}; the funnel rebuilds the watchlist daily "
-                    f"instead of chasing an old level")
-            say(f"{sig['signal_date']:%Y-%m-%d} {t} | REJECTED: no breakout â€” "
-                f"next session high {float(bar['high']):.2f} <= level "
-                f"{level:.2f}; signal expired")
+        if bar is None:
+            _hi = float(frame.iloc[_end - 1]["high"])
+            if TRIGGER_SESSIONS == 1:
+                _why = "no breakout (signal expired)"
+                _det = (f"next session high {_hi:.2f} <= level "
+                        f"{level:.2f}; the funnel rebuilds the watchlist "
+                        f"daily instead of chasing an old level")
+            else:
+                _why = f"no breakout within {TRIGGER_SESSIONS} sessions"
+                _det = (f"highest high {_hi:.2f} over {_end - j} armed "
+                        f"session(s) <= level {level:.2f}")
+            _log = _det
+            _reject(rejects, t, sig, _why, _det)
+            say(f"{sig['signal_date']:%Y-%m-%d} {t} | REJECTED: {_why} - {_log}")
             continue
+        j = bar
+        bar = frame.iloc[j]
         atr = sig.get("atr14")
         entry = level
         stop = round(entry - STOP_ATR * atr, 2) if atr else None
@@ -1363,5 +1398,39 @@ if __name__ == "__main__":
     assert "..." not in _txt_w or "more (see the JSON report)" in _txt_w
     _txt_e = format_report(_rep_edge)
     assert "SIGNALS REJECTED BEFORE ENTRY" in _txt_e, _txt_e[:400]
+
+    # ------------------------------------------------- tuner knobs (env-only)
+    # The coil gate and the multi-session trigger are BACKTEST-ONLY knobs; the
+    # runs above prove they are inert when unset. Rebinding the module globals
+    # is exactly what the env vars do at import time.
+    _f_kn = _frame([(99, 101, 98, 100), (100, 101.5, 99, 100.5),
+                    (101, 103, 100, 102.5)])
+    _sig_kn = {"ticker": "AAA", "signal_idx": 0,
+               "signal_date": _f_kn.index[0], "level": 102.0, "atr14": 1.0,
+               "rs": 10.0, "adr_pct": 4.0}
+    _rej1 = []
+    assert replay(_f_kn, [dict(_sig_kn)], max_hold=0, log=RationaleLog(),
+                  rejects=_rej1) == []
+    assert _rej1[0]["reason"] == "no breakout (signal expired)", _rej1
+    _trig_default = TRIGGER_SESSIONS
+    _cap_default = MAX_COIL_WIDTH_PCT
+    try:
+        TRIGGER_SESSIONS = 2            # stay armed one extra session
+        _rej2 = []
+        _tr2 = replay(_f_kn, [dict(_sig_kn)], max_hold=0,
+                      log=RationaleLog(), rejects=_rej2)
+        assert len(_tr2) == 1 and not _rej2, (_tr2, _rej2)
+        assert _tr2[0]["entry"] == 102.0 and _tr2[0]["r"] is not None, _tr2
+        assert _tr2[0]["entry_date"] == _f_kn.index[2], _tr2  # 2nd armed bar
+        # a coil wider than the cap never becomes a signal at all
+        MAX_COIL_WIDTH_PCT = 1.0
+        _cnt_kn = {}
+        assert signals("AAA", _GOOD, _SPY, 5e9, _I0, 1, RationaleLog(),
+                       reject_counts=_cnt_kn) == []
+        assert any(k.startswith("stage2: coil too wide") for k in _cnt_kn), \
+            _cnt_kn
+    finally:
+        TRIGGER_SESSIONS = _trig_default
+        MAX_COIL_WIDTH_PCT = _cap_default
 
     print("backtest.py self-test: ALL CHECKS PASSED")
