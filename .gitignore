@@ -15,6 +15,9 @@ charts/
 # Runtime artifacts (Service A output; regenerated every run, read by Service B)
 watchlist_latest.json
 
+# Runtime artifacts (backtest report — regenerated every run, opt-in via --json)
+backtest_report*.json
+
 # Runtime logs
 logs/
 
