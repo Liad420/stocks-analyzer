@@ -46,6 +46,13 @@ load_dotenv()
 
 # --- tunables (env-overridable; defaults per the Phase 19 roadmap) ----------
 HISTORY_PERIOD = os.environ.get("HISTORY_PERIOD", "2y")
+# Yahoo/MCP ranges this project may ask for. 5y+ were unlocked 2026-09-15 for
+# the year-selectable backtest (ONE wide fetch -> slice any calendar year).
+# The deployed tradingview-mcp server must carry the matching allowlist patch
+# (vendor/tradingview-mcp + tradingview-mcp copies): an unknown period there is
+# silently rewritten to "1y", so backtest.py verifies the returned span and
+# aborts loudly instead of slicing years that are not in the data.
+PERIODS = ("1mo", "3mo", "6mo", "1y", "2y", "5y", "10y", "20y", "30y")
 MIN_BARS = int(os.environ.get("HISTORY_MIN_BARS", "260"))
 MIN_COMMON_BARS = int(os.environ.get("HISTORY_MIN_COMMON_BARS", "200"))
 MAX_CONCURRENT = int(os.environ.get("HISTORY_MAX_CONCURRENT", "6"))
@@ -175,10 +182,11 @@ def fetch_batch(tickers: list[str], period: str | None = None,
     """
     tickers = [t for t in dict.fromkeys(tickers or []) if t]
     period = period or HISTORY_PERIOD
-    if period not in ("1mo", "3mo", "6mo", "1y", "2y"):
+    if period not in PERIODS:
         raise ValueError(
             f"invalid HISTORY_PERIOD {period!r} — MCP accepts "
-            "1mo/3mo/6mo/1y/2y (use 2y for the 252-bar Mansfield warmup)")
+            f"{'/'.join(PERIODS)} (use 2y for the 252-bar Mansfield warmup; "
+            f"5y+ exists for year-window backtests)")
     t0 = time.perf_counter()
     frames, dropped = asyncio.run(_fetch_async(tickers, period, include_spy))
     spy = frames.pop(SPY_TICKER, _SPY_CACHE.get(SPY_TICKER))

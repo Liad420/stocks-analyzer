@@ -371,7 +371,36 @@ with the PC off (Phases 21.4 + 24).
   1294.14; equity 100,000 -> 99,000 (-1R) -> 101,475 (+2.5R) -> 100,460
   (-1R) at 1% risk.
 
-## Phase 21: Telegram Interactive Approval + trades.db [Milestone 9]
+- [x] Task 20.6 *(new)*: Year-window backtesting + data provenance. The backtest can now target ANY calendar window: `--year 2019`,
+  `--years 2015,2016,2019`, `--from/--to`, with `--span` selecting the Yahoo/MCP range fetched ONCE (`2y` default, auto `20y`
+  with a window; `30y` reaches 1996). Requested years are sliced out of the SAME in-memory frames (extra years cost zero extra
+  fetching) and each window keeps FULL prior history for SMA200/RS/ATR - no look-ahead, no blind warmup.
+  WHERE THE NUMBERS COME FROM: bars come from the local tradingview-mcp server (`daily_price_history` ->
+  `tradingview_mcp.core.services.history_service.get_daily_history` -> Yahoo chart
+  `query1.finance.yahoo.com/v8/finance/chart`, split/dividend adjusted, `interval=1d`) - the SAME MCP boundary Service
+  A/B use. No second data source, no synthetic bars; every price printed in the report is a real bar, and every
+  rejection reason is the gate's own output.
+  Two MCP copies carry a 2026-09-15 allowlist patch (`5y/10y/20y/30y`): `vendor/tradingview-mcp/src/.../history_service.py`
+  (git-tracked canon) and the deployed `tradingview-mcp/src/.../history_service.py` (untracked; the editable install the
+  venv imports from). The MCP silently rewrites an unknown period to `1y`, so `verify_span()` compares SPY's oldest bar
+  against the requested span and ABORTS with remediation text rather than slicing years that are not in the data.
+  Yahoo `range=max` is deliberately NOT allowed (it returns a partial 405-bar series).
+  Output/verify: report adds `TRADES TAKEN`, `SIGNALS REJECTED BEFORE ENTRY` (grouped + per-signal detail: gap open,
+  no breakout, position already open, unusable ATR14, signal on the last bar), `PER-TICKER FUNNEL` (why an absent
+  ticker has no trade) and `YEAR-BY-YEAR COMPARISON`; all of it is structured in the JSON (`trades_detail`,
+  `trades_rejected`, `trades_rejected_hist`, `per_ticker`, `windows`) for the dashboard. Reason keys are grouped by
+  SHAPE (numeric values collapse to `#`; `sma50`/`ATR14` keep their digits) while the rationale log keeps exact strings.
+  Self-test covers window parsing/bounds, the warmup cap and inside-warmup skip, one-fetch-per-multi-window, the
+  downgrade guard, whole-frame-window == unwindowed equivalence and the new sections; live E2E ran `--year 2021`
+  and `--years 2020,2021,2022` against the real MCP.
+
+## Phase 21: Autonomous Execution + Trade Explanation + trades.db [Milestone 9]
+> **Direction change (user decision).** The bot is autonomous: it places the bracket itself and Telegram alerts are
+> INFORMATIONAL and detailed - not a tap-to-approve gate. `EXECUTION_MODE=auto|manual` (env) selects behaviour:
+> `auto` = enter immediately, message is a receipt explaining why; `manual` = the same message carries
+> [Approve]/[Reject]. Either way the audited state machine (PENDING -> APPROVED -> EXECUTED) records the paper trail.
+> Every alert must answer: why this entry, why this stop, why this target, and (Task 21.5) why the stop moved.
+
 - [x] Task 21.1: `trade_store.py` + `trades.db` (separate from
   scanner_results.db): trades(id, trade_date, ticker, signal_id, state
   PENDING|APPROVED|REJECTED|EXECUTED|EXPIRED, breakout_price, stop_price,
@@ -412,30 +441,36 @@ with the PC off (Phases 21.4 + 24).
   create/approve/execute/expire + interleaved reads) -> 200 rows, exact
   per-state counts, no 'database is locked', no traceback, journal=wal,
   exit codes [0, 0].
-- [ ] Task 21.2: `notifier.send_trade_approval(signal)` — sendMessage with
-  inline keyboard [✅ Approve]|[❌ Reject] (plain requests, no
-  python-telegram-bot); text = ticker, breakout px, RVOL, stop, 2.5R target,
-  shares; store message_id + expires_at = now + 3 min. Edges: send fail ->
-  stays PENDING, 2 retries then EXPIRED; duplicate PENDING ticker -> suppressed
-  + log. Verify: offline stub asserts markup + fields; live button press ->
-  callback observed via getUpdates.
-- [ ] Task 21.3: Callback handler in the `telegram_bot.py` long-poll loop:
-  callback_data approve:<signal_id>/reject:<signal_id>. TTL exact: decided >=
-  expires_at -> abort trade, edit message "⏰ Expired — price moved, trade
-  aborted", answerCallbackQuery, state EXPIRED; on-time approve -> APPROVED +
-  injected executor hook (zero IBKR dependency in this phase); on-time reject ->
-  REJECTED + edit; ALWAYS answerCallbackQuery. 30s sweeper: stale PENDING ->
-  EXPIRED + edit (covers the no-click case). Edges: double-tap -> idempotent
-  "already decided"; unknown signal_id -> safe answer. Verify: pytest fake
-  updates — in-TTL approve calls executor exactly once; +3m1s late press ->
-  EXPIRED, executor NOT called, expiry message asserted; reject path; double-
-  approve no-op. Live: real press < TTL executes the stub; TTL=5s test config
-  simulates the late press.
-- [ ] Task 21.4: Auto-mode seam `approval_flow.decide(signal) ->
-  APPROVED|REJECTED|EXPIRED` reading `TRADE_MODE` env (ASK = Telegram approval,
-  default for this phase; AUTO = immediately APPROVED, Phase 24) so full-auto
-  later is a ONE-FLAG switch with zero call-site changes. Verify: pytest both
-  modes through the same seam.
+- [ ] Task 21.2: `trade_rationale.py` (pure, no I/O) - the why behind every number, built from what the gates already
+  returned: entry (which gates passed and their OWN values: SPY regime, price/vol/mcap, SMA50/150/200 stack + 200-slope,
+  ADX/+DI/-DI, squeeze BB low..high = the breakout level, Keltner bounds, Mansfield RS vs SPY, ADR%, ATR14; the trigger
+  that fired and signal-date -> next-session entry), stop (`entry - 1.5*ATR14` as formula + distance + % + $ risk/share),
+  target (`entry + 2.5R` as formula + R multiple + % move + R:R), size (`floor(equity*1% / (1.5*ATR14))` with the
+  equity and cap used), trailing move (old -> new stop, which rule fired, R locked in vs R at risk) and exit (reason +
+  the same numbers). Edges: missing ATR14/equity -> prints `REFUSED: <why>` instead of inventing a number.
+  Verify: offline asserts on hand-built verdicts (exact strings, formulas, numbers) + a missing-ATR refusal case.
+- [ ] Task 21.3: `notifier.send_trade_alert(trade, rationale)` - the informational alert: ticker, signal date, entry/
+  stop/target with the Task 21.2 why-block, shares, risk $, and the plan (trail rule). `EXECUTION_MODE=auto` -> the
+  bracket is already placed and this is a RECEIPT; `manual` -> same message + [Approve]/[Reject] keyboard, storing
+  message_id + expires_at (Task 21.1 PENDING path). Edges: send failure is retried, logged and NEVER blocks or unwinds
+  a placed trade; long rationale chunked under Telegram's 4096-char limit (2 messages max).
+  Verify: offline stub asserts fields/format for both modes + chunking; live paper alert received.
+- [ ] Task 21.4: `approval_flow.decide(signal)` seam + `telegram_bot.py` callback/sweeper, used ONLY when
+  `EXECUTION_MODE=manual`: callback_data approve:<id>/reject:<id>, exact-TTL rule (decided >= expires_at -> EXPIRED +
+  price-moved edit), 30s sweeper, startup orphan recovery. In `auto` mode `decide()` is auto-approve, so the SAME
+  audited state machine still runs - no schema change. Edges/Verify: TTL expiry, duplicate ticker suppressed, a decision
+  racing the sweeper.
+- [ ] Task 21.5 *(new)*: Trailing-stop notifications - wire the trailing-SL engine (Task 22.7 intraday / 26.4 Chandelier)
+  to `trade_rationale` + `notifier`: every stop move sends `SL moved: old -> new (rule, R locked in, R at risk)` and
+  writes it to trades.db, so the reasoning is visible after the fact. Edges: no-op moves suppressed (min 0.1% or 0.25R
+  delta); an unacked trail update is retried then reported as a WARNING, never silently dropped.
+  Verify: replay a hand-built bar path through the engine and assert the exact messages + DB rows.
+- [ ] Task 21.6 *(new - pulls a minimal read-only dashboard ahead of Phase 25)*: `dashboard.py` serving
+  `127.0.0.1:8765` with NO new dependency (stdlib `http.server` + the already-installed plotly): (a) backtest windows
+  from `backtest_report*.json` - year picker + the TRADES TAKEN / SIGNALS REJECTED / PER-TICKER FUNNEL tables, (b) live
+  trades from `trades.db` opened READ-ONLY (never locks Service B), with the Task 21.2 rationale attached. No writes, no
+  order buttons. Phase 25 remains the fuller Streamlit version (needs the `streamlit` dep added - see Task 25.1).
+  Verify: renders for a 0-trade window, a missing report file (friendly message) and a 20y multi-window report.
 
 ## Phase 22: Service B — Swing Execution Engine (16:25 IDT -> market close) [Milestone 10]
 *New dependency `ib_insync` (or the maintained `ib_async` fork as a drop-in) —
@@ -543,7 +578,6 @@ logic; gap-through-target locks the MOC-equivalent gain at next open.*
   with "Sector limit reached."; 2 active -> 3rd allowed; SECTOR_LIMIT=1 env
   tightens to first-only; mixed unknown-sector rows still enforced.
 
-## Phase 23: Orchestration, Scheduling & E2E Paper Test [Milestone 11]
 ## Phase 23: Orchestration, Scheduling & E2E Paper Test [Milestone 11]
 - [ ] Task 23.1: `service_b.py` entrypoint (SWING — no EOD flatten):
   reconcile trades.db vs IB on start (22.6: pick up GTC working orders + open

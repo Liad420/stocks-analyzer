@@ -42,16 +42,34 @@ Public API:
           log=None) -> accepted signal dicts (rationale streamed to ``log``)
   replay(frame, signals, max_hold=None, log=None) -> closed/open trade dicts
   run_backtest(universe=None, fetch=None, ...) -> report dict
+  parse_windows(year=None, years=None, date_from=None, date_to=None) -> list
+  run_windows(windows, ...) -> list of report dicts (ONE fetch, one pass each)
+  verify_span(spy, span) -> None, raises if the MCP silently downgraded it
   format_report(report, include_rationale=False) -> str
+  format_windows_table(reports) -> str
 
 Self-check (offline, zero network):  venv python backtest.py
 Real run (scanner + MCP history):    venv python backtest.py --live --limit 20
+
+Year windows (change it every run - no code edit):
+    venv python backtest.py --live --year 2019 --limit 40
+    venv python backtest.py --live --years 2015,2016,2017
+    venv python backtest.py --live --from 2019-01-01 --to 2019-06-30
+    venv python backtest.py --live --year 2008 --span 30y --tickers AAPL,MSFT
+`--span` is the Yahoo/MCP range fetched ONCE (default 2y, auto-widened to
+20y when a window is asked for); every requested year is then sliced out of
+the SAME frames in memory, so extra years cost no extra data. A window still
+needs WARMUP bars of history BEFORE it opens (SMA200 / Mansfield RS / ATR14),
+so a year sitting inside the warmup is skipped with an honest reason - widen
+--span instead of lowering the warmup (a window that merely OPENS before the
+warmup is capped at the warmup and still trades the rest of the window).
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -79,10 +97,93 @@ CAPITAL = float(os.environ.get("BACKTEST_CAPITAL", "100000"))
 RISK_PCT = float(os.environ.get("BACKTEST_RISK_PCT", "0.01"))
 MAX_HOLD = int(os.environ.get("BACKTEST_MAX_HOLD_DAYS", "60"))
 LIMIT = int(os.environ.get("BACKTEST_LIMIT", "20"))
+SPAN = os.environ.get("BACKTEST_SPAN", "2y")            # no-window default
+WINDOW_SPAN = os.environ.get("BACKTEST_WINDOW_SPAN", "20y")   # window default
 STOP_ATR = 1.5                  # stop = entry - 1.5*ATR14   (Task 22.3)
 TARGET_R = 2.5                  # target = entry + 2.5R      (Task 22.3)
 SMA200_WINDOW = 200             # stack + slope series (service_a owns the span)
 LOOKBACK_252 = 252              # 52-week window
+
+
+def _span_years(span: str) -> float | None:
+    """'20y' -> 20.0; anything without a year suffix -> None (1mo/1y style)."""
+    _s = str(span or "").strip().lower()
+    return float(_s[:-1]) if _s.endswith("y") and _s[:-1].isdigit() else None
+
+
+def verify_span(spy, span: str, now=None) -> None:
+    """Abort LOUDLY when the deployed MCP silently downgraded the period.
+
+    The MCP rewrites an unknown period to "1y" instead of failing, so a 20y
+    request that quietly returns ~250 bars would later be sliced into "years"
+    that are simply not in the data - wrong numbers, silently. Comparing the
+    oldest SPY bar against the requested span turns that into a hard error.
+    SPY is the instrument to check: it is the benchmark and has bars back to
+    1993, unlike a recent IPO.
+    """
+    _yrs = _span_years(span)
+    if _yrs is None or spy is None or not len(spy):
+        return
+    _oldest = pd.Timestamp(spy.index[0])
+    _now = pd.Timestamp(now) if now is not None else pd.Timestamp.now()
+    _have = (_now - _oldest).total_seconds() / (365.25 * 86400.0)
+    if _have < 0.75 * _yrs:
+        raise RuntimeError(
+            f"asked the MCP for span {span!r} but SPY only reaches back "
+            f"{_have:.1f} years ({_oldest:%Y-%m-%d}) - the deployed "
+            f"tradingview-mcp copy is downgrading unknown periods to 1y. "
+            f"Apply the allowlist patch to BOTH copies "
+            f"(tradingview-mcp/src + vendor/tradingview-mcp/src, "
+            f"core/services/history_service.py) and retry; refusing to slice "
+            f"year windows out of data that is not there.")
+
+
+def _window_index(frame: pd.DataFrame, start, end):
+    """(first, last) bar index inside [start, end] inclusive -> (None, None).
+
+    Inclusive on both ends so --year 2019 means 2019-01-01..2019-12-31 and
+    --from/--to behave the same way a human reads them.
+    """
+    if frame is None or not len(frame):
+        return None, None
+    i0 = int(frame.index.searchsorted(pd.Timestamp(start), side="left"))
+    i1 = int(frame.index.searchsorted(pd.Timestamp(end), side="right")) - 1
+    i1 = min(i1, len(frame) - 1)
+    if i0 >= len(frame) or i1 < i0:
+        return None, None
+    return i0, i1
+
+
+def parse_windows(year=None, years=None, date_from=None, date_to=None) -> list:
+    """CLI-ish window spec -> [{label, start, end}, ...] ([] when none asked).
+
+    --year 2019 / --years 2015,2016 / --from + --to are just conveniences over
+    the same (start, end) pair, so every downstream code path is one shape.
+    """
+    def _year_window(spec: str) -> dict:
+        """'2019' -> {label, start, end}; anything else fails LOUD and clear."""
+        try:
+            n = int(spec)
+        except ValueError:
+            raise ValueError(f"bad year {spec!r} - use 4 digits, e.g. 2019")
+        if not 1900 <= n <= 2999:
+            raise ValueError(f"bad year {spec!r} - outside 1900..2999")
+        return {"label": str(n), "start": f"{n}-01-01", "end": f"{n}-12-31"}
+
+    _y = str(year or "").strip()
+    _from, _to = str(date_from or "").strip(), str(date_to or "").strip()
+    specs = [s.strip() for s in str(years or "").split(",") if s.strip()]
+    out = [_year_window(s) for s in specs]
+    if _y and not out:
+        out = [_year_window(_y)]
+    if _from or _to:
+        if _y or out:
+            raise ValueError("use either --year/--years or --from/--to, "
+                             "not both")
+        out = [{"label": f"{_from or 'start'}..{_to or 'end'}",
+                "start": _from or "1900-01-01",
+                "end": _to or "2999-12-31"}]
+    return out
 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -105,6 +206,62 @@ class RationaleLog(list):
 def _sink(log_fn):
     """None -> a no-op sink, so callers never need a log."""
     return log_fn if log_fn is not None else (lambda _line: None)
+
+
+def _norm_reason(reason: str) -> str:
+    """Reason -> countable shape: numbers become '#' (price 13.11 < 15 ->
+    price # < #). Exact numbers stay in the rationale log and rejection
+    details; grouping keeps the summary readable and the JSON small."""
+    return re.sub(r"(?<![A-Za-z0-9])\d+(?:\.\d+)?", "#", str(reason))
+
+
+def _bump(counts: dict | None, reason: str) -> None:
+    """Tally one gate rejection (None-safe: counting is opt-in)."""
+    if counts is not None:
+        key = _norm_reason(reason)
+        counts[key] = counts.get(key, 0) + 1
+
+
+def _reject(rejects: list | None, ticker: str, sig: dict, reason: str,
+            detail: str) -> None:
+    """Record a TRADE-level rejection: a gate-passed signal that never filled.
+
+    Kept structured (not just a printed line) so the report can group them and
+    the dashboard can read them from the JSON instead of parsing text.
+    """
+    if rejects is None:
+        return
+    rejects.append({
+        "ticker": ticker,
+        "signal_date": _iso(sig.get("signal_date")),
+        "level": sig.get("level"),
+        "atr14": sig.get("atr14"),
+        "reason": reason,
+        "detail": detail,
+    })
+
+
+def _hist_by(rows: list, key: str = "reason") -> dict:
+    """[{reason: ...}, ...] -> {reason: count}, biggest first."""
+    hist: dict[str, int] = {}
+    for row in rows or []:
+        hist[row[key]] = hist.get(row[key], 0) + 1
+    return dict(sorted(hist.items(), key=lambda kv: -kv[1]))
+
+
+def _top_reason(hist: dict) -> str | None:
+    """Biggest-count key of a {reason: count} map (None when empty)."""
+    return max(hist.items(), key=lambda kv: kv[1])[0] if hist else None
+
+
+def _no_trade_reason(counts: dict, rej: list, n_signals: int) -> str:
+    """One-line honest answer to 'why is this ticker not in the trade list?'"""
+    top_trade = _top_reason(_hist_by(rej))
+    if top_trade:
+        return f"signal never filled: {top_trade}"
+    if n_signals:
+        return "signal rejected before entry (see the rationale log)"
+    return f"no signal: {_top_reason(counts) or 'no bars evaluated'}"
 
 
 def _sma_last(hist: pd.DataFrame, span: int):
@@ -160,7 +317,7 @@ def stage2_reason(verdict: dict) -> str:
 
 def signals(ticker: str, frame: pd.DataFrame, spy: pd.DataFrame,
             market_cap: float | None = None, warmup: int | None = None,
-            step: int | None = None, log=None) -> list:
+            step: int | None = None, log=None, reject_counts=None) -> list:
     """Walk the bars: SPY gate -> Stage 1 -> Stage 2, one rationale line each.
 
     Evaluation bar ``i`` only ever sees bars 0..i (no look-ahead). Returns the
@@ -192,6 +349,7 @@ def signals(ticker: str, frame: pd.DataFrame, spy: pd.DataFrame,
         pos = int(spy.index.searchsorted(day, side="right"))
         ok, why = stage1_filter.spy_regime_ok(spy_closes[:pos])
         if not ok:
+            _bump(reject_counts, f"regime: {why}")
             say(f"{day:%Y-%m-%d} {ticker} | REJECTED: market regime gate "
                 f"({why} â€” the live funnel aborts the whole day here)")
             continue
@@ -199,12 +357,14 @@ def signals(ticker: str, frame: pd.DataFrame, spy: pd.DataFrame,
         series = service_a.sma200_series(frame.iloc[:i + 1])
         ok, why = stage1_filter.filter_row(row, series)
         if not ok:
+            _bump(reject_counts, f"stage1: {why}")
             say(f"{day:%Y-%m-%d} {ticker} | REJECTED stage1: {why}")
             continue
         stock = frame.iloc[:i + 1]
         verdict = stage2_precision.stage2_evaluate(
             ticker, stock, spy.iloc[:pos], None, day)
         if not verdict["pass"]:
+            _bump(reject_counts, f"stage2: {stage2_reason(verdict)}")
             say(f"{day:%Y-%m-%d} {ticker} | REJECTED stage2: "
                 f"{stage2_reason(verdict)}")
             continue
@@ -223,7 +383,7 @@ def signals(ticker: str, frame: pd.DataFrame, spy: pd.DataFrame,
 
 
 def replay(frame: pd.DataFrame, sigs: list, max_hold: int | None = None,
-           log=None) -> list:
+           log=None, rejects=None) -> list:
     """Trade the accepted signals, one position per ticker (no pyramiding).
 
     Entry (Task 22.2/22.5 semantics): the session AFTER the signal must trade
@@ -244,22 +404,34 @@ def replay(frame: pd.DataFrame, sigs: list, max_hold: int | None = None,
     for sig in sorted(sigs, key=lambda s: s["signal_idx"]):
         t = sig["ticker"]
         if sig["signal_idx"] <= open_until:
+            _reject(rejects, t, sig, "position already open (no pyramiding)",
+                    "the live swing engine holds one position per ticker")
             say(f"{sig['signal_date']:%Y-%m-%d} {t} | REJECTED: position "
                 f"already open (no pyramiding â€” Task 22.2)")
             continue
         j = sig["signal_idx"] + 1
         if j >= len(frame):
+            _reject(rejects, t, sig, "signal on the last bar "
+                    "(no session left to trigger)",
+                    "the trigger needs the NEXT session to trade through")
             say(f"{sig['signal_date']:%Y-%m-%d} {t} | REJECTED: signal on the "
                 f"last bar â€” no session left to trigger (end of data)")
             continue
         bar = frame.iloc[j]
         level = sig["level"]
         if float(bar["open"]) > level:
+            _reject(rejects, t, sig, "gap open above the level (skipped)",
+                    f"opened {float(bar['open']):.2f} above level {level:.2f}; "
+                    f"the trigger never chases a gap (Task 22.2)")
             say(f"{sig['signal_date']:%Y-%m-%d} {t} | REJECTED: gap open "
                 f"{float(bar['open']):.2f} above level {level:.2f} â€” skipped "
                 f"(Task 22.2 gap rule)")
             continue
         if float(bar["high"]) <= level:
+            _reject(rejects, t, sig, "no breakout (signal expired)",
+                    f"next session high {float(bar['high']):.2f} <= level "
+                    f"{level:.2f}; the funnel rebuilds the watchlist daily "
+                    f"instead of chasing an old level")
             say(f"{sig['signal_date']:%Y-%m-%d} {t} | REJECTED: no breakout â€” "
                 f"next session high {float(bar['high']):.2f} <= level "
                 f"{level:.2f}; signal expired")
@@ -268,6 +440,9 @@ def replay(frame: pd.DataFrame, sigs: list, max_hold: int | None = None,
         entry = level
         stop = round(entry - STOP_ATR * atr, 2) if atr else None
         if not stop or stop <= 0 or stop >= entry:
+            _reject(rejects, t, sig, "unusable ATR14 (refused to size)",
+                    f"ATR14 {atr} gives no usable stop; the risk engine "
+                    f"refuses to guess (Task 22.3)")
             say(f"{sig['signal_date']:%Y-%m-%d} {t} | REJECTED: unusable ATR14 "
                 f"({atr}) â€” refusing to size a trade with no stop")
             continue
@@ -393,23 +568,145 @@ def _reject_hist(lines) -> dict:
     for line in lines:
         parts = line.split(" | REJECTED", 1)
         if len(parts) == 2:
-            reason = parts[1].lstrip(": ").strip()
+            reason = _norm_reason(parts[1].lstrip(": ").strip())
             hist[reason] = hist.get(reason, 0) + 1
     return dict(sorted(hist.items(), key=lambda kv: -kv[1]))
 
 
 def run_backtest(universe=None, fetch=None, tickers=None, limit=None,
                  warmup=None, step=None, capital=None, risk_pct=None,
-                 max_hold=None, log=None) -> dict:
-    """Full strategy pass over the 2y frames -> report dict.
+                 max_hold=None, log=None, data=None, window=None,
+                 span=None) -> dict:
+    """Full strategy pass over the fetched frames -> report dict.
 
     Data path = Service A's (scanner universe -> history_service.fetch_batch
     on the MCP boundary) â€” same frames, same gates, no second data source.
     ``universe``/``fetch`` are injectable so the self-check runs offline with
-    zero network; ``log`` collects the rationale lines.
+    zero network; ``log`` collects the rationale lines. ``data`` = a
+    pre-fetched payload, which is what lets a multi-year run reuse ONE fetch,
+    and ``window`` = {"label", "start", "end"} restricts which bars may
+    signal: each ticker keeps its FULL prior history for SMA200/RS/ATR (the
+    window bounds the traded range, never the indicator lookback, so there is
+    no look-ahead and no artificially blind warmup).
     """
     log = log if log is not None else RationaleLog()
-    fetch = fetch or fetch_batch
+    fetch = fetch or (lambda tks: fetch_batch(tks, period=span or SPAN))
+    if universe is None:
+        import scanner_query
+
+        universe = scanner_query.query_stage1_universe()
+    rows = list((universe or {}).get("rows") or [])
+    if tickers:
+        want = {t.strip().upper() for t in tickers if t.strip()}
+        rows = [r for r in rows if str(r["ticker"]).upper() in want]
+    elif limit is not None:
+        rows = rows[:limit]
+    data = data if data is not None else (fetch([r["ticker"] for r in rows])
+                                          or {})
+    frames, dropped = dict(data.get("frames") or {}), dict(
+        data.get("dropped") or {})
+    spy = data.get("spy")
+    if spy is None:
+        raise RuntimeError("SPY frame missing â€” the regime gate and Mansfield "
+                           "RS need a benchmark; aborting instead of scoring "
+                           "blind")
+    # A long span must really be long: the MCP silently rewrites an unknown
+    # period to "1y", and slicing year windows out of 1y of data would be
+    # wrong numbers rather than a visible failure.
+    if (_span_years(span or SPAN) or 0) > 2:
+        verify_span(spy, span or SPAN)
+    mcap = {r["ticker"]: r.get("market_cap") for r in rows}
+    win = dict(window) if window else None
+    need = WARMUP if warmup is None else warmup
+    skipped: dict[str, str] = {}
+    sigs, trades = [], []
+    trade_rejects: list = []
+    per_ticker: dict[str, dict] = {}
+    for t in sorted(frames):
+        if t == "SPY":
+            continue
+        fr, wu = frames[t], warmup
+        if win:
+            i0, i1 = _window_index(fr, win["start"], win["end"])
+            if i0 is None:
+                skipped[t] = (f"no bars inside {win['label']} (frame "
+                              f"{fr.index[0]:%Y-%m-%d}..{fr.index[-1]:%Y-%m-%d})")
+                continue
+            if i1 < need:
+                skipped[t] = (f"{win['label']} ends at bar {i1}, inside the "
+                              f"{need}-bar indicator warmup - no bar here can "
+                              f"be evaluated; widen --span")
+                continue
+            # A window that merely OPENS before the warmup is capped at it (the
+            # early bars are the indicators' warmup), never evaluated blind.
+            fr, wu = fr.iloc[:i1 + 1], max(i0, need)
+        counts: dict[str, int] = {}
+        found = signals(t, fr, spy, mcap.get(t), wu, step, log,
+                        reject_counts=counts)
+        sigs.extend(found)
+        t_trades = replay(fr, found, max_hold, log, rejects=trade_rejects)
+        trades.extend(t_trades)
+        # Per-ticker funnel: the audit trail for "why did this one not trade?"
+        # lives beside the ticker, so nobody has to grep a 10k-line log.
+        closed_t = [x for x in t_trades if not x["open"]]
+        rej_t = [r for r in trade_rejects if r["ticker"] == t]
+        per_ticker[t] = {
+            "bars": len(fr), "signals": len(found), "trades": len(t_trades),
+            "closed": len(closed_t), "open": len(t_trades) - len(closed_t),
+            "wins": sum(1 for x in closed_t if x["r"] > 0),
+            "avg_r": (sum(x["r"] for x in closed_t) / len(closed_t)
+                      if closed_t else None),
+            "total_r": (sum(x["r"] for x in closed_t) if closed_t else 0.0),
+            "gate_rejections": counts,
+            "trade_rejections": _hist_by(rej_t),
+            "why_no_trade": (None if t_trades else
+                             _no_trade_reason(counts, rej_t, len(found))),
+        }
+    bars = [f.index for f in frames.values() if len(f)]
+    start_date = pd.Timestamp(win["start"]) if win else min(
+        (ix[0] for ix in bars), default=None)
+    stats = metrics(trades, capital, risk_pct, start_date=start_date)
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "tickers": sorted(t for t in frames if t != "SPY"),
+        "requested": len(rows), "dropped": dropped,
+        "span": span or SPAN,
+        "window": {
+            "label": (win or {}).get("label"),
+            "requested_start": (win or {}).get("start"),
+            "requested_end": (win or {}).get("end"),
+            "start": _iso(min((ix[0] for ix in bars), default=None)),
+            "end": _iso(max((ix[-1] for ix in bars), default=None)),
+            "warmup": need,
+            "step": STEP if step is None else step,
+            "max_hold_days": MAX_HOLD if max_hold is None else max_hold,
+            "skipped": skipped,
+        },
+        "signals": len(sigs),
+        "reject_hist": _reject_hist(log),
+        "trades_detail": trades,
+        "trades_rejected": trade_rejects,
+        "trades_rejected_hist": _hist_by(trade_rejects),
+        "per_ticker": per_ticker,
+        "rationale": list(log),
+        **stats,
+    }
+
+
+def run_windows(windows: list, universe=None, fetch=None, tickers=None,
+                limit=None, warmup=None, step=None, capital=None,
+                risk_pct=None, max_hold=None, span=None) -> list:
+    """Run ONE pass per window over ONE shared fetch -> list of reports.
+
+    Fetching is the slow part (an MCP round-trip per ticker), so the wide span
+    is fetched exactly once and every window is then sliced out of the same
+    frames in memory: adding 2016 after 2015 costs zero extra data. Each report
+    carries its own rationale log and its own metrics, so comparing years is a
+    table rather than a re-run.
+    """
+    if not windows:
+        return []
+    fetch = fetch or (lambda tks: fetch_batch(tks, period=span or WINDOW_SPAN))
     if universe is None:
         import scanner_query
 
@@ -421,41 +718,39 @@ def run_backtest(universe=None, fetch=None, tickers=None, limit=None,
     elif limit is not None:
         rows = rows[:limit]
     data = fetch([r["ticker"] for r in rows]) or {}
-    frames, dropped = dict(data.get("frames") or {}), dict(
-        data.get("dropped") or {})
     spy = data.get("spy")
-    if spy is None:
-        raise RuntimeError("SPY frame missing â€” the regime gate and Mansfield "
-                           "RS need a benchmark; aborting instead of scoring "
-                           "blind")
-    mcap = {r["ticker"]: r.get("market_cap") for r in rows}
-    sigs, trades = [], []
-    for t in sorted(frames):
-        if t == "SPY":
-            continue
-        found = signals(t, frames[t], spy, mcap.get(t), warmup, step, log)
-        sigs.extend(found)
-        trades.extend(replay(frames[t], found, max_hold, log))
-    bars = [f.index for f in frames.values() if len(f)]
-    stats = metrics(trades, capital, risk_pct,
-                    start_date=min((ix[0] for ix in bars), default=None))
-    return {
-        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "tickers": sorted(t for t in frames if t != "SPY"),
-        "requested": len(rows), "dropped": dropped,
-        "window": {
-            "start": _iso(min((ix[0] for ix in bars), default=None)),
-            "end": _iso(max((ix[-1] for ix in bars), default=None)),
-            "warmup": WARMUP if warmup is None else warmup,
-            "step": STEP if step is None else step,
-            "max_hold_days": MAX_HOLD if max_hold is None else max_hold,
-        },
-        "signals": len(sigs),
-        "reject_hist": _reject_hist(log),
-        "trades_detail": trades,
-        "rationale": list(log),
-        **stats,
-    }
+    out = []
+    for win in windows:
+        out.append(run_backtest(
+            universe={"rows": rows}, fetch=fetch, data=data, window=win,
+            warmup=warmup, step=step, capital=capital, risk_pct=risk_pct,
+            max_hold=max_hold, span=span or WINDOW_SPAN, log=RationaleLog()))
+    return out
+
+
+def format_windows_table(reports: list) -> str:
+    """Year-by-year comparison table (one line per window, honest blanks)."""
+    head = (f"{'window':<24}{'signals':>8}{'trades':>8}{'win%':>7}"
+            f"{'avgR':>7}{'totalR':>8}{'maxDD%':>8}{'final eq':>12}")
+    lines = ["=" * 78, "YEAR-BY-YEAR COMPARISON", "-" * 78, head, "-" * 78]
+    for rep in reports:
+        w = rep.get("window") or {}
+        wr = rep.get("win_rate")
+        avg = rep.get("avg_r")
+        lines.append(
+            f"{str(w.get('label') or '?'):<24}{rep.get('signals', 0):>8}"
+            f"{rep.get('closed', 0):>8}"
+            f"{(f'{wr:.1%}' if wr is not None else '-'):>7}"
+            f"{(f'{avg:+.2f}' if avg is not None else '-'):>7}"
+            f"{rep.get('total_r', 0.0):>+8.2f}"
+            f"{rep.get('max_drawdown_pct', 0.0):>8.2f}"
+            f"{rep.get('final_equity', 0.0):>12,.0f}")
+        for t, why in (w.get("skipped") or {}).items():
+            lines.append(f"    skipped {t}: {why}")
+    lines.append("-" * 78)
+    lines.append("same frames for every window: one fetch, one pass per year.")
+    lines.append("Informational only — not financial advice.")
+    return "\n".join(lines)
 
 
 def format_report(report: dict, include_rationale: bool = False) -> str:
@@ -502,10 +797,63 @@ def format_report(report: dict, include_rationale: bool = False) -> str:
                 pts.append(curve[-1])
             lines.append("equity curve  " + "  ".join(
                 f"{p['date']}:{p['equity']:,.0f}" for p in pts))
+    def _num(v, fmt=".2f"):
+        """Number or 'n/a' - report columns must never blow up on None."""
+        return f"{v:{fmt}}" if isinstance(v, (int, float)) else "n/a"
+
+    taken = report.get("trades_detail") or []
+    lines.append("-" * 78)
+    lines.append(f"TRADES TAKEN ({len(taken)})")
+    if not taken:
+        lines.append("  none - no accepted signal reached a fill in this window")
+    else:
+        lines.append(f"  {'entry':<11}{'exit':<11}{'tkr':<7}{'entry px':>9}"
+                     f"{'stop':>8}{'target':>8}{'exit px':>9}{'R':>8}{'held':>5}"
+                     f"  {'exit reason':<24}entry context")
+        for tr in sorted(taken, key=lambda x: (x["entry_date"], x["ticker"])):
+            lines.append(
+                f"  {tr['entry_date']:%Y-%m-%d} {tr['exit_date']:%Y-%m-%d} "
+                f"{tr['ticker']:<7}{tr['entry']:>9.2f}{tr['stop']:>8.2f}"
+                f"{tr['target']:>8.2f}{tr['exit']:>9.2f}{tr['r']:>+8.2f}"
+                f"{tr['sessions_held']:>5}  {str(tr['exit_reason']):<24}"
+                f"RS {_num(tr.get('rs'), '.1f')} / ADR "
+                f"{_num(tr.get('adr_pct'))}% / ATR {_num(tr.get('atr14'))}")
+    rej = report.get("trades_rejected") or []
+    rej_hist = report.get("trades_rejected_hist") or {}
+    lines.append("-" * 78)
+    lines.append(f"SIGNALS REJECTED BEFORE ENTRY ({len(rej)}) - signals that "
+                 f"passed every gate but never filled")
+    if not rej:
+        lines.append("  none - every accepted signal filled")
+    else:
+        for reason, count in rej_hist.items():
+            lines.append(f"  {count:>5}x  {reason}")
+        lines.append("  details:")
+        for row in rej[:12]:
+            lines.append(f"    {row['signal_date']} {row['ticker']:<7}"
+                         f"level {_num(row.get('level'))}  {row['detail']}")
+        if len(rej) > 12:
+            lines.append(f"    ... {len(rej) - 12} more (see the JSON report)")
+    pt = report.get("per_ticker") or {}
+    if pt:
+        lines.append("-" * 78)
+        lines.append("PER-TICKER FUNNEL")
+        lines.append(f"  {'ticker':<7}{'signals':>8}{'trades':>7}{'closed':>7}"
+                     f"{'W':>4}{'avgR':>8}   why no trade / top rejection")
+        for tkr, d in sorted(pt.items(), key=lambda kv: (-kv[1]["trades"],
+                                                        -kv[1]["signals"],
+                                                        kv[0])):
+            note = (d.get("why_no_trade")
+                    or _top_reason(d.get("gate_rejections") or {}) or "")
+            avg = d.get("avg_r")
+            lines.append(
+                f"  {tkr:<7}{d['signals']:>8}{d['trades']:>7}{d['closed']:>7}"
+                f"{d['wins']:>4}"
+                f"{(f'{avg:+.2f}' if avg is not None else '-'):>8}   {note}")
     hist = report.get("reject_hist") or {}
     lines.append("-" * 78)
-    lines.append(f"rejections ({sum(hist.values())} decisions, "
-                 f"{len(hist)} distinct reasons)")
+    lines.append(f"gate rejections before entry ({sum(hist.values())} decisions, "
+                 f"{len(hist)} distinct reason shapes)")
     for reason, count in list(hist.items())[:8]:
         lines.append(f"  {count:>5}x  {reason}")
     if len(hist) > 8:
@@ -530,7 +878,13 @@ if __name__ == "__main__":
                             format="%(levelname)s %(name)s: %(message)s")
         _argv = sys.argv[1:]
         _tk = _arg(_argv, "--tickers")
-        _rep = run_backtest(
+        _wins = parse_windows(
+            year=_arg(_argv, "--year"),
+            years=_arg(_argv, "--years"),
+            date_from=_arg(_argv, "--from"),
+            date_to=_arg(_argv, "--to"))
+        _span = _arg(_argv, "--span", str, WINDOW_SPAN if _wins else SPAN)
+        _common = dict(
             tickers=_tk.split(",") if _tk else None,
             limit=_arg(_argv, "--limit", int, LIMIT),
             warmup=_arg(_argv, "--warmup", int, WARMUP),
@@ -538,8 +892,18 @@ if __name__ == "__main__":
             capital=_arg(_argv, "--capital", float, CAPITAL),
             risk_pct=_arg(_argv, "--risk", float, RISK_PCT),
             max_hold=_arg(_argv, "--max-hold", int, MAX_HOLD),
-            log=RationaleLog(echo="--verbose" in _argv))
-        print(format_report(_rep, include_rationale="--quiet" not in _argv))
+            span=_span)
+        if _wins:                          # year windows: ONE fetch, N passes
+            _reps = run_windows(_wins, **_common)
+            for _r in _reps:
+                print(format_report(_r, include_rationale=False))
+            print(format_windows_table(_reps))
+            _rep = _reps[0] if len(_reps) == 1 else {"windows": _reps}
+        else:
+            _rep = run_backtest(
+                log=RationaleLog(echo="--verbose" in _argv), **_common)
+            print(format_report(_rep,
+                                include_rationale="--quiet" not in _argv))
         _out = _arg(_argv, "--json", str, REPORT_PATH)
         with open(_out, "w", encoding="utf-8") as _fh:
             json.dump(_rep, _fh, indent=2, default=str)
@@ -763,8 +1127,12 @@ if __name__ == "__main__":
                        "z | REJECTED stage1: adx 19.9 < 20",
                        "w | TRADE OPEN: entry 100.00",
                        "v | ACCEPTED: RS 5.0"])
-    assert _h == {"stage1: adx 19.9 < 20": 2,
+    assert _h == {"stage1: adx # < #": 2,
                   "market regime gate (spy-below-sma50)": 1}, _h
+    # numeric VALUES collapse to '#', identifiers keep their digits
+    assert _norm_reason("stage1: price 13.1135 < 15") == "stage1: price # < #"
+    assert _norm_reason("stack close<=sma50") == "stack close<=sma50"
+    assert _norm_reason("ATR14 0.0") == "ATR14 #"
 
     # --- integration: run_backtest over injected universe + fetch seams -----
     _uni = {"rows": [{"ticker": "AAA", "close": 190.0, "market_cap": 5e9},
@@ -853,5 +1221,147 @@ if __name__ == "__main__":
     assert _rep0["closed"] == 0 and _rep0["tickers"] == [], _rep0
     assert "no closed trades" in format_report(_rep0)
     assert "1 dropped" in format_report(_rep0)
+
+    # ---------------------------------------------------------------- windows
+    # Year windows: fetch ONCE, slice per year; every rejection is structured.
+    def _d(i):
+        return _GOOD.index[i].strftime("%Y-%m-%d")
+
+    _pw = parse_windows(year="2019")
+    assert _pw == [{"label": "2019", "start": "2019-01-01",
+                    "end": "2019-12-31"}], _pw
+    assert [w["label"] for w in parse_windows(years="2015, 2016")] == ["2015",
+                                                                     "2016"]
+    assert parse_windows(date_from="2019-01-01",
+                         date_to="2019-06-30")[0]["end"] == "2019-06-30"
+    assert parse_windows() == [] and parse_windows(year="") == []
+    try:
+        parse_windows(year="2019", date_from="2019-01-01")
+    except ValueError as _exc:
+        assert "not both" in str(_exc), _exc
+    else:
+        raise AssertionError("--year and --from accepted together")
+
+    # inclusive bounds, and a window with no bars -> honest (None, None)
+    assert _window_index(_GOOD, _d(5), _d(9)) == (5, 9)
+    assert _window_index(_GOOD, _d(0), _d(-1)) == (0, len(_GOOD) - 1)
+    assert _window_index(_GOOD, "1999-01-01", "1999-12-31") == (None, None)
+
+    # the MCP-downgrade guard: a 1y frame may never pass for a 20y span
+    verify_span(_SPY, "1y")
+    try:
+        verify_span(_SPY, "20y")
+    except RuntimeError as _exc:
+        assert "downgrading unknown periods to 1y" in str(_exc), _exc
+        assert "history_service.py" in str(_exc), _exc
+    else:
+        raise AssertionError("a 20y span was accepted from a 1y frame")
+
+    _uni1 = {"rows": [{"ticker": "AAA", "market_cap": 5e9}]}
+    _calls: list = []
+
+    def _fetch1(tks):
+        _calls.append(list(tks))
+        return {"frames": {"AAA": _GOOD}, "dropped": {}, "spy": _SPY}
+
+    # whole-frame window == the unwindowed answer, and the fetch happens once
+    _rep_nw = run_backtest(universe=_uni1, fetch=_fetch1, warmup=_I0,
+                           log=RationaleLog())
+    _rep_w = run_backtest(universe=_uni1, fetch=_fetch1, warmup=_I0,
+                          window={"label": "all", "start": _d(0),
+                                  "end": _d(-1)}, log=RationaleLog())
+    assert _rep_w["closed"] + _rep_w["open"] >= 1, _rep_w
+    assert (_rep_w["closed"], _rep_w["open"], _rep_w["signals"],
+            _rep_w["total_r"]) == \
+        (_rep_nw["closed"], _rep_nw["open"], _rep_nw["signals"],
+         _rep_nw["total_r"]), \
+        ("a whole-frame window must equal the unwindowed run",
+         _rep_w["closed"], _rep_nw["closed"])
+    # structured trade-level rejections are grouped and attached per ticker
+    assert _rep_w["trades_rejected_hist"], _rep_w["trades_rejected_hist"]
+    _pt_a = _rep_w["per_ticker"]["AAA"]
+    assert _pt_a["trade_rejections"], _pt_a
+    assert _pt_a["trades"] == len(_rep_w["trades_detail"]), _pt_a
+    assert _pt_a["why_no_trade"] is None, _pt_a
+    assert _rep_w["window"]["label"] == "all"
+    assert _rep_w["window"]["requested_start"] == _d(0), _rep_w["window"]
+    assert _calls == [["AAA"], ["AAA"]], _calls
+
+    # window cut AT the signal bar: the entry session falls outside it, so the
+    # signal is now a structured trade-level rejection instead of a fill
+    _rep_edge = run_backtest(universe=_uni1, fetch=_fetch1, warmup=_I0,
+                             window={"label": "to-signal", "start": _d(0),
+                                     "end": _d(_I0)}, log=RationaleLog())
+    assert _rep_edge["signals"] >= 1 and _rep_edge["closed"] == 0, _rep_edge
+    assert _rep_edge["trades_rejected"], _rep_edge
+    assert all(r["reason"].startswith("signal on the last bar")
+               for r in _rep_edge["trades_rejected"]), \
+        _rep_edge["trades_rejected"]
+    assert _rep_edge["trades_rejected_hist"], _rep_edge
+    _edge0 = _rep_edge["trades_rejected"][0]
+    assert _edge0["ticker"] == "AAA" and _edge0["signal_date"] == _d(_I0)
+    _acc_edge = next(ln for ln in _rep_edge["rationale"]
+                     if "| ACCEPTED:" in ln)
+    assert f"breakout level {_edge0['level']:.2f}" in _acc_edge, \
+        (_edge0, _acc_edge)
+    assert _edge0["detail"] == "the trigger needs the NEXT session to trade " \
+        "through", _edge0
+
+    # a window that lies entirely INSIDE the warmup is skipped, honestly
+    _rep_early = run_backtest(universe=_uni1, fetch=_fetch1, warmup=_I0,
+                              window={"label": "early", "start": _d(0),
+                                      "end": _d(50)}, log=RationaleLog())
+    _why_win = _rep_early["window"]["skipped"]["AAA"]
+    assert "warmup" in _why_win and "--span" in _why_win, _why_win
+    assert _rep_early["signals"] == 0 and _rep_early["per_ticker"] == {}
+
+    # a window that merely OPENS before the warmup is capped at the warmup and
+    # still trades the rest of the window (never evaluates blind bars)
+    _rep_cap = run_backtest(universe=_uni1, fetch=_fetch1, warmup=_I0,
+                            window={"label": "capped", "start": _d(0),
+                                    "end": _d(-1)}, log=RationaleLog())
+    assert (_rep_cap["open"], _rep_cap["closed"]) == (_rep_nw["open"],
+                                                     _rep_nw["closed"]), \
+        _rep_cap["closed"]
+    assert "skipped" not in _rep_cap["window"] or not _rep_cap["window"][
+        "skipped"], _rep_cap["window"]
+
+    # gate rejections are counted per ticker, so "why no trade" is answerable
+    _rep_m = run_backtest(
+        universe={"rows": [{"ticker": "CCC", "market_cap": 5e9}]},
+        fetch=lambda tks: {"frames": {"CCC": _mutant}, "dropped": {},
+                           "spy": _SPY}, warmup=_I0, log=RationaleLog())
+    _ccc = _rep_m["per_ticker"]["CCC"]
+    assert _ccc["trades"] == 0 and _ccc["signals"] == 0, _ccc
+    assert _ccc["why_no_trade"].startswith("no signal: "), _ccc
+    assert _ccc["gate_rejections"], _ccc
+
+    # multi-year: ONE fetch for N windows, per-window reports + table
+    _calls.clear()
+    _reps = run_windows([{"label": "w-early", "start": _d(0), "end": _d(280)},
+                         {"label": "w-late", "start": _d(281), "end": _d(-1)}],
+                        universe=_uni1, fetch=_fetch1, warmup=_I0, span="1y")
+    assert len(_calls) == 1, _calls
+    assert [r["window"]["label"] for r in _reps] == ["w-early", "w-late"]
+    assert _reps[0]["rationale"] and _reps[1]["rationale"], (
+        len(_reps[0]["rationale"]), len(_reps[1]["rationale"]))
+    assert _reps[0]["closed"] + _reps[0]["open"] == \
+        len(_reps[0]["trades_detail"]), _reps[0]
+    _tbl = format_windows_table(_reps)
+    for _needle in ("YEAR-BY-YEAR COMPARISON", "w-early", "w-late",
+                    "one fetch, one pass per year", "not financial advice"):
+        assert _needle in _tbl, (_needle, _tbl)
+    assert run_windows([], universe=_uni1, fetch=_fetch1) == []
+
+    # the report itself lists taken trades, rejected signals and the funnel
+    _txt_w = format_report(_rep_w)
+    for _needle in ("TRADES TAKEN", "SIGNALS REJECTED BEFORE ENTRY",
+                    "PER-TICKER FUNNEL", "gate rejections before entry",
+                    "entry context", "exit reason"):
+        assert _needle in _txt_w, (_needle, _txt_w[:400])
+    assert "none - every accepted signal filled" not in _txt_w
+    assert "..." not in _txt_w or "more (see the JSON report)" in _txt_w
+    _txt_e = format_report(_rep_edge)
+    assert "SIGNALS REJECTED BEFORE ENTRY" in _txt_e, _txt_e[:400]
 
     print("backtest.py self-test: ALL CHECKS PASSED")
