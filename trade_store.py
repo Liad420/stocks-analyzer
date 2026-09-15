@@ -335,6 +335,22 @@ def _notify(notify, text: str) -> bool:
         return False
 
 
+def _expire_quietly(row: dict, now: datetime | None, path: str | None,
+                    note: str) -> dict | None:
+    """Expire ONE row, tolerating a decision that landed mid-sweep.
+
+    The bot thread can decide a row between the read and the write (the classic
+    tap-at-the-TTL-boundary race). That is a race, not an error: skip the row
+    and let the decision stand, instead of killing an unattended sweep with an
+    IllegalTransition.
+    """
+    try:
+        return set_state(row["id"], "EXPIRED", now=now, path=path, note=note)
+    except (IllegalTransition, TradeNotFound) as exc:
+        log.info("skipping expiry of trade %s: %s", row.get("id"), exc)
+        return None
+
+
 def sweep_expired(now: datetime | None = None, notify=None,
                   path: str | None = None) -> list:
     """PENDING rows past ``expires_at`` -> EXPIRED (+ optional batch notice).
@@ -352,8 +368,9 @@ def sweep_expired(now: datetime | None = None, notify=None,
                                 "expires_at <= ?", (_iso(now),))
         finally:
             conn.close()
-    done = [set_state(r["id"], "EXPIRED", now=now, path=path,
-                      note="approval TTL expired (sweeper)") for r in stale]
+    done = [r for r in (_expire_quietly(row, now, path,
+                                        "approval TTL expired (sweeper)")
+                        for row in stale) if r]
     if done and notify is not None:
         _notify(notify, f"Expired {len(done)} unapproved trade request(s) - "
                         f"the price moved, nothing was placed.")
@@ -377,10 +394,10 @@ def recover_orphans(notify=None, now: datetime | None = None,
                                   "WHERE state = 'APPROVED'", ())
         finally:
             conn.close()
-    done = [set_state(r["id"], "EXPIRED", now=now or _now(), path=path,
-                      note="orphan APPROVED recovered at startup "
-                           "(no placement)")
-            for r in orphans]
+    done = [r for r in (_expire_quietly(
+        row, now or _now(), path,
+        "orphan APPROVED recovered at startup (no placement)")
+        for row in orphans) if r]
     if done and notify is not None:
         tickers = ", ".join(sorted({r["ticker"] for r in done}))
         _notify(notify, f"Recovered {len(done)} orphaned APPROVED trade(s) "
@@ -690,6 +707,13 @@ if __name__ == "__main__":
                       f"moved, nothing was placed."], _notes
     assert sweep_expired(now=_due, notify=_notes.append, path=_db3) == []
     assert len(_notes) == 1                          # nothing due -> no notice
+    # race guard: a row DECIDED between the sweeper's read and its write is
+    # skipped (a tap at the TTL boundary must not kill an unattended sweep)
+    _race = create_pending("RACE", _DAY, 10.0, 9.0, 12.5, now=_T0, path=_db3)
+    reject(_race["id"], path=_db3)
+    assert _expire_quietly(get(_race["id"], _db3), _T0, _db3, "lost race") is None
+    assert get(_race["id"], _db3)["state"] == "REJECTED", "decision was overwritten"
+    assert _expire_quietly({"id": 987654}, _T0, _db3, "gone") is None
 
     # --- orphan recovery: APPROVED but never placed (crash window) ---------
     _db4 = os.path.join(_tmp, "t4.db")
