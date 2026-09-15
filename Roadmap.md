@@ -377,9 +377,11 @@ with the PC off (Phases 21.4 + 24).
   fetching) and each window keeps FULL prior history for SMA200/RS/ATR - no look-ahead, no blind warmup.
   WHERE THE NUMBERS COME FROM: bars come from the local tradingview-mcp server (`daily_price_history` ->
   `tradingview_mcp.core.services.history_service.get_daily_history` -> Yahoo chart
-  `query1.finance.yahoo.com/v8/finance/chart`, split/dividend adjusted, `interval=1d`) - the SAME MCP boundary Service
-  A/B use. No second data source, no synthetic bars; every price printed in the report is a real bar, and every
-  rejection reason is the gate's own output.
+  `query1.finance.yahoo.com/v8/finance/chart`, `interval=1d`; SPLIT-adjusted, dividends NOT adjusted - the series matches the actual printed closes a live chart shows) - the SAME MCP boundary Service
+  A/B use. Verified against the real feed 2026-09-15: SPY 2019-01-02 close 250.18, SPY 2020-03-23 (COVID low) 222.95,
+  NVDA 2021-12-03 30.693 (= 306.93 pre-split / 10), and the report's own rejection detail ("next session high 30.24")
+  matches the fetched NVDA 2021-12-06 high 30.241 exactly. No second data source, no synthetic bars; every price
+  printed in the report is a real bar, and every rejection reason is the gate's own output.
   Two MCP copies carry a 2026-09-15 allowlist patch (`5y/10y/20y/30y`): `vendor/tradingview-mcp/src/.../history_service.py`
   (git-tracked canon) and the deployed `tradingview-mcp/src/.../history_service.py` (untracked; the editable install the
   venv imports from). The MCP silently rewrites an unknown period to `1y`, so `verify_span()` compares SPY's oldest bar
