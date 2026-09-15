@@ -48,6 +48,7 @@ import json
 import logging
 import os
 import tempfile
+from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
 
@@ -64,6 +65,10 @@ WATCHLIST_PATH = os.path.join(HERE, "watchlist_latest.json")
 WATCHLIST_MAX = int(os.environ.get("WATCHLIST_MAX", "15"))
 WATCHLIST_MIN = int(os.environ.get("WATCHLIST_MIN", "10"))
 STALE_MAX_HOURS = float(os.environ.get("WATCHLIST_STALE_HOURS", "20"))
+SESSION_GUARD = os.environ.get(
+    "SERVICE_A_SESSION_GUARD", "true").strip().lower() not in ("0", "false",
+                                                               "no")
+_ET_FALLBACK = timezone(timedelta(hours=-4))   # EDT — only if tzdata is absent
 
 
 def _pocket_baseline(stock_data) -> int | None:
@@ -196,6 +201,30 @@ def build_watchlist(stage1_rows, spy_closes, sma200_by_ticker=None,
 _SMA200_WINDOW = 200
 
 
+def market_session_ok(now=None) -> tuple:
+    """(ok_bool, reason) — will the US market trade this ET calendar date?
+
+    A 15:00 IDT run is 08:00 ET on the SAME ET date, so the ET date decides
+    whether a session exists at all. Weekend ET dates are refused here so
+    Service B can never be handed a watchlist that looks fresh on a day the
+    market never traded. US holidays are deliberately NOT guessed at: the real
+    holiday calendar belongs to the scheduler (Task 23.2) — one source of
+    truth, not two half-calendars.
+    """
+    ref = now or datetime.now(timezone.utc)
+    if ref.tzinfo is None:                       # naive -> treat as UTC
+        ref = ref.replace(tzinfo=timezone.utc)
+    try:
+        from zoneinfo import ZoneInfo
+
+        et = ref.astimezone(ZoneInfo("America/New_York"))
+    except Exception:                            # no tzdata on a bare install
+        et = ref.astimezone(_ET_FALLBACK)
+    if et.weekday() >= 5:
+        return False, f"US market closed ({et:%A %Y-%m-%d} ET — no session)"
+    return True, f"US session day {et:%Y-%m-%d} ET"
+
+
 def sma200_series(frame, span: int | None = None) -> list:
     """Last ``span+1`` SMA200 values off a daily frame ([] = fail-closed).
 
@@ -246,25 +275,48 @@ def _outage_fallback(exc, path, notify_text, notify_digest, stale_hours=None):
 
 
 def run_daily(universe=None, fetch=None, notify_text=None, notify_digest=None,
-              path=None, today=None, stale_hours=None) -> dict:
-    """One Service A run -> ranked atomic JSON + Telegram digest.
+              path=None, today=None, stale_hours=None, now=None) -> dict:
+    """Public Service A entrypoint: session guard + crash notice around the funnel.
+
+    Two unattended-run safety nets live HERE rather than in the pipeline:
+      * US-session guard (SERVICE_A_SESSION_GUARD, default on): a weekend ET
+        date skips the whole run — Service B must never receive a watchlist
+        that looks fresh on a day the market never traded. ``now`` is
+        injectable so the guard is deterministic in tests.
+      * crash notice: any unexpected failure is reported to Telegram (the
+        scheduler only ever sees an exit code) and then re-raised.
+    """
+    if notify_text is None or notify_digest is None:
+        import notifier
+        notify_text = notify_text or notifier.send_text
+        notify_digest = notify_digest or notifier.send_watchlist_digest
+    if SESSION_GUARD:
+        ok, why = market_session_ok(now)
+        if not ok:
+            notify_text(f" Service A skipped — {why}. No watchlist today.")
+            log.warning("session guard: %s", why)
+            return {"skipped": True, "reason": why, "rows": []}
+    try:
+        return _run_pipeline(universe, fetch, notify_text, notify_digest,
+                             path, today, stale_hours)
+    except Exception as exc:
+        notify_text(f" Service A run failed: {type(exc).__name__}: {exc}")
+        raise
+
+
+def _run_pipeline(universe, fetch, notify_text, notify_digest, path, today,
+                  stale_hours) -> dict:
+    """The funnel itself — see run_daily() for the safety nets around it.
 
     Ordering IS the design (Task 20.1): the SPY regime gate runs FIRST on SPY
     bars alone — a downtrend day costs one history fetch, zero per-stock
     screens, zero Stage-2 calls and sends exactly ONE message. The pre-pass
     (stage1_filter.prefilter_row) then decides which tickers deserve 2y of
     daily bars, because the SMA200 slope gate needs 21 SMA200 points that only
-    history can supply; few survivors -> few bars fetched.
-
-    All seams (``universe`` / ``fetch`` / ``notify_text`` / ``notify_digest``)
-    are injectable so tests run offline with zero network. The JSON file is
-    the source of truth — the digest is sent from the file just written.
+    history can supply; few survivors -> few bars fetched. The JSON file on
+    disk is the source of truth — the digest mirrors the file just written.
     """
     path = WATCHLIST_PATH if path is None else path
-    if notify_text is None or notify_digest is None:
-        import notifier
-        notify_text = notify_text or notifier.send_text
-        notify_digest = notify_digest or notifier.send_watchlist_digest
     fetch = fetch or _default_fetch
 
     if universe is None:
@@ -469,11 +521,16 @@ if __name__ == "__main__":
     _p3 = os.path.join(_tmp, "wl3.json")
     _dl, _dig, _calls = [], [], []
     _SPY_DOWN_LONG = _frame6(300, 460.0, -0.05)           # close < SMA50
+    # deterministic clock for the US-session guard: 12:00 UTC = 08:00 ET, i.e.
+    # exactly when Service A runs (15:00 IDT)
+    _MON = datetime(2026, 9, 14, 12, 0, tzinfo=timezone.utc)   # Monday
+    _SAT = datetime(2026, 9, 12, 12, 0, tzinfo=timezone.utc)   # Saturday
+    _SUN = datetime(2026, 9, 13, 12, 0, tzinfo=timezone.utc)   # Sunday
     out = run_daily(universe={"rows": [_row("AAA")], "universe_count": 1},
                     fetch=lambda t: (_calls.append(list(t)),
                                      {"SPY": _SPY_DOWN_LONG})[1],
                     notify_text=_dl.append, notify_digest=_dig.append,
-                    path=_p3)
+                    path=_p3, now=_MON)
     assert out["aborted"] and out["rows"] == [], out
     assert _dl == [stage1_filter.ABORT_MESSAGE], _dl      # single message
     assert _dig == [], _dig                               # no digest on abort
@@ -489,7 +546,7 @@ if __name__ == "__main__":
                     fetch=lambda t: ({"SPY": _SPY_SLOW} if list(t) == ["SPY"]
                                      else _frames),
                     notify_text=_dl.append, notify_digest=_dig.append,
-                    path=_p3, today=_T0)
+                    path=_p3, today=_T0, now=_MON)
     assert out["prefiltered"] == 1, out                   # BBB fails price
     assert [r["ticker"] for r in out["rows"]] == ["AAA"], out
     assert out["funnel"] == {"stage1": 1, "stage2": 1}, out
@@ -504,7 +561,7 @@ if __name__ == "__main__":
     out = run_daily(universe={"rows": [_row("ZZZ", close=5.0)],
                               "universe_count": 1},
                     fetch=lambda t: {"SPY": _SPY_SLOW}, notify_text=_dl.append,
-                    notify_digest=_dig.append, path=_p3, today=_T0)
+                    notify_digest=_dig.append, path=_p3, today=_T0, now=_MON)
     assert out["rows"] == [] and out["prefiltered"] == 0, out
     assert _dl == [] and len(_dig) == 1 and _dig[0]["rows"] == [], (_dl, _dig)
     assert json.load(open(_p3, encoding="utf-8"))["rows"] == []
@@ -524,7 +581,7 @@ if __name__ == "__main__":
         _dig.clear()
         out = run_daily(fetch=lambda t: {"SPY": _SPY_SLOW},
                         notify_text=_dl.append, notify_digest=_dig.append,
-                        path=_p3)
+                        path=_p3, now=_MON)
         assert out["outage"] and out["rows"], out
         assert len(_dl) == 1 and "reusing the last watchlist" in _dl[0], _dl
         assert _dig and _dig[0]["rows"][0]["ticker"] == "AAA", _dig
@@ -533,10 +590,66 @@ if __name__ == "__main__":
         _sq.WATCHLIST_PATH = os.path.join(_tmp, "missing.json")
         out = run_daily(fetch=lambda t: {"SPY": _SPY_SLOW},
                         notify_text=_dl.append, notify_digest=_dig.append,
-                        path=os.path.join(_tmp, "missing.json"))
+                        path=os.path.join(_tmp, "missing.json"), now=_MON)
         assert out["outage"] and out["rows"] == [] and _dig == [], out
         assert len(_dl) == 1 and "no fresh watchlist" in _dl[0], _dl
     finally:
         _sq.query_stage1_universe, _sq.WATCHLIST_PATH = _orig_q, _orig_wl
+
+    # --- market_session_ok: ET weekday gate (Task 23.2 owns holidays) ------
+    assert market_session_ok(_MON) == (True, "US session day 2026-09-14 ET"), \
+        market_session_ok(_MON)
+    ok_sun, why_sun = market_session_ok(_SUN)
+    assert not ok_sun and "US market closed" in why_sun and "Sunday" in why_sun
+    ok_sat, why_sat = market_session_ok(_SAT)
+    assert not ok_sat and "Saturday" in why_sat, why_sat
+    assert market_session_ok(datetime(2026, 9, 14, 12, 0))[0]  # naive -> UTC
+
+    # --- run_daily: weekend ET -> skipped, ONE message, zero work ----------
+    _dl.clear()
+    _dig.clear()
+    _calls.clear()
+    # fresh path: _p3 already holds the outage fixture above, so a stale file
+    # would make the "must not write" assertion meaningless
+    _p4 = os.path.join(_tmp, "wl_skip.json")
+    out = run_daily(universe={"rows": [_row("AAA")], "universe_count": 1},
+                    fetch=lambda t: (_calls.append(list(t)), {})[1],
+                    notify_text=_dl.append, notify_digest=_dig.append,
+                    path=_p4, now=_SUN)
+    assert out["skipped"] and out["rows"] == [], out
+    assert _calls == [] and _dig == [], (_calls, _dig)   # no fetch, no digest
+    assert not os.path.exists(_p4), "skip day must not write a watchlist"
+    assert len(_dl) == 1 and "skipped" in _dl[0] and "Sunday" in _dl[0], _dl
+
+    # ... and a manual/weekend back-test can turn the guard off (env-driven)
+    _guard_was = SESSION_GUARD
+    globals()["SESSION_GUARD"] = False
+    try:
+        _dl.clear()
+        _dig.clear()
+        out = run_daily(universe={"rows": [_row("AAA")], "universe_count": 1},
+                        fetch=lambda t: {"SPY": _SPY_SLOW},
+                        notify_text=_dl.append, notify_digest=_dig.append,
+                        path=_p4, today=_T0, now=_SUN)
+        assert not out.get("skipped") and len(_dig) == 1, (out, _dig)
+        assert os.path.exists(_p4), "guard off must write the watchlist"
+    finally:
+        globals()["SESSION_GUARD"] = _guard_was
+
+    # --- run_daily: unexpected crash -> Telegram notice, then re-raise ------
+    _dl.clear()
+
+    def _boom_fetch(tickers):
+        raise RuntimeError("offline-simulated crash")
+
+    try:
+        run_daily(universe={"rows": [_row("AAA")], "universe_count": 1},
+                  fetch=_boom_fetch, notify_text=_dl.append,
+                  notify_digest=_dig.append, path=_p3, now=_MON)
+    except RuntimeError as exc:
+        assert "offline-simulated crash" in str(exc), exc
+    else:
+        raise AssertionError("crash swallowed instead of re-raised")
+    assert len(_dl) == 1 and "Service A run failed" in _dl[0], _dl
 
     print("service_a.py self-test: ALL CHECKS PASSED")
