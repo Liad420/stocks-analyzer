@@ -12,8 +12,9 @@ Views:
      (universe, span, years, thresholds, stop/target/trigger knobs), save and
      load presets, manage the report files the dashboard shows, set UI prefs.
 
-Every run is a plain `backtest.py --live ...` subprocess carrying the same env
-knobs the module already reads, so anything shown here is reproducible in a
+Every run is a plain `backtest_harness.py --live ...` subprocess (the legacy
+`backtest.py` stays switchable in the Manager) carrying the same env
+knobs the strategy core reads, so anything shown here is reproducible in a
 terminal (the Manager prints the exact command + env).
 
 Run:  venv python -m streamlit run dashboard.py
@@ -70,8 +71,14 @@ KNOB_ENV = {
     "mcap_mode": "BACKTEST_MCAP_MODE",
 }
 
+# `limit` is the backtest's UNIVERSE SAMPLE (today's top-mcap names), NOT the
+# daily watchlist cap - policy.watchlist_cap (15) is that, and it is applied
+# after the gates. LIVE scans the whole ~400-name screener page and only then
+# keeps the top 15 by RS, so a 15-name sample is ~4% of live breadth and makes
+# a 0-trade year statistically normal (measured 2026-09-16, 2024 window:
+# 25 names -> 20 signals / 2 fills, 100 names -> 71 signals / 8 fills).
 DEFAULT_CFG = {
-    "limit": 15, "span": "20y", "warmup": 260, "step": 1,
+    "limit": 100, "span": "20y", "warmup": 260, "step": 1,
     "capital": 100000.0, "risk_pct": 0.01, "max_hold": 60,
     "tickers": "", "years": "2023,2024", "year": "",
     "date_from": "", "date_to": "",
@@ -423,6 +430,13 @@ def render_window(rep, cfg, key="w"):
     if skipped:
         st.warning("skipped tickers: " + "; ".join(
             f"{t}: {why}" for t, why in skipped.items()))
+    # The most dangerous report is the one that LOOKS fine: a window whose span
+    # never reached warmup shows 0 trades with empty histograms, which reads as
+    # "no setups" when it is really "no data". The harness flags it in `biases`
+    # ("WINDOW TOO EARLY FOR THE SPAN") - never let it pass silently here.
+    for bias in (rep.get("biases") or []):
+        if "TOO EARLY" in str(bias) or "no bar could be evaluated" in str(bias):
+            st.error(str(bias))
     render_metrics(rep)
     fig = equity_chart(rep)
     if fig:
@@ -574,8 +588,8 @@ def view_live(cfg):
 def view_manager(cfg):
     """The control screen: run a tuned backtest, manage presets/files/prefs."""
     st.subheader("Run a backtest with your own settings")
-    st.caption("every field maps to a real `backtest.py` flag or env knob; "
-               "the exact command + env are shown before you run it, so "
+    st.caption("every field maps to a real flag or env knob on the selected "
+               "engine; the exact command + env are shown before you run it, so "
                "anything here is reproducible in a terminal.")
     spans = ["2y", "5y", "10y", "20y", "30y"]
     with st.form("run_form"):
@@ -588,8 +602,17 @@ def view_manager(cfg):
         c1, c2, c3 = st.columns(3)
         with c1:
             st.markdown("**universe / window**")
-            limit = st.slider("universe limit (today's top-mcap names)", 3, 100,
-                              int(cfg["limit"]))
+            limit = st.slider("universe sample (today's top-mcap names)", 3, 400,
+                              int(cfg["limit"]),
+                              help="the number of names the backtest SCANS. "
+                                   "LIVE scans the whole ~400-name screener page "
+                                   "and then keeps the top 15 by Mansfield RS "
+                                   "(that cap is `watchlist cap` in the strategy "
+                                   "column). A small sample is the #1 reason a "
+                                   "year shows 0-2 trades: measured 2024 window, "
+                                   "25 names -> 20 signals / 2 fills vs 100 "
+                                   "names -> 71 signals / 8 fills. The first run "
+                                   "pays the fetch; bars_cache makes re-runs fast.")
             tickers = st.text_input("explicit tickers (overrides scanner)",
                                     cfg["tickers"],
                                     help="e.g. AAPL,MSFT,NVDA")
@@ -969,8 +992,8 @@ def main():
         st.divider()
         st.caption("read-only by design: this screen never writes to \n"
                    "trades.db and never places an order.")
-        st.caption("CLI equivalent:\n`python backtest.py --live --years 2023,2024 "
-                   "--limit 15`")
+        st.caption("CLI equivalent:\n`python backtest_harness.py --live "
+                   "--years 2023,2024 --limit 100`")
     if view == "Backtest":
         view_backtest(cfg)
     elif view == "Provenance":
