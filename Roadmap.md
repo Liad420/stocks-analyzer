@@ -756,3 +756,107 @@ logic; gap-through-target locks the MOC-equivalent gain at next open.*
   rationale log reflects the new threshold ("Rejected: ADX is 23" appears at
   threshold 25); stop-multiplier slider changes the SL price shown on
   rejected/taken trades accordingly.
+
+## Phase 27: Policy Optimisation + Real IBKR Cost Model (2024-replay driven)
+> **Why this phase exists.** The 2024 replay (100-name universe) produced
+> -1.49% / -1.26R over 8 trades. Three findings came out of that report, not
+> out of opinion: (a) `trigger_sessions=1` let runners expire — NVDA armed 8
+> times and never filled because the breakout came on day 2-3; (b) trades with
+> real profit gave it ALL back and closed -1.0R (WDC +1.98R MFE, SHOP +1.69R
+> MFE, SCCO +1.63R MFE) because `trail_atr=0.0` left the stop at its initial
+> level the whole way; (c) the ADR >= 3.0% floor stacked on a squeeze
+> requirement rejected 4,991 bar-days on `squeeze;adr` inside a top-100
+> mega-cap book. A fourth issue is not a strategy knob at all: a flat
+> `commission_pct` of notional is not what a US equity venue actually bills.
+>
+> **Order matters:** the cost model (27.1) ships FIRST, because every
+> performance number below it is only trustworthy once the fills are charged
+> what a real venue charges. The strategy knobs (27.2-27.5) then move on top of
+> a correct cost basis, and 27.6 re-runs the SAME window so the measured delta
+> is the policy, not the accounting.
+- [ ] Task 27.1 *(FIRST — the cost basis)*: **IBKR Pro Tiered US equities cost
+  model** in `contracts.py`, replacing the flat percentage of notional for the
+  replay path.
+  - 27.1a `IBKRTieredCostModel`: `base_per_share=0.0035` +
+    `pass_through_per_share=0.0025` (= `total_per_share=0.0060`),
+    `min_order_fee=0.35` per order, `max_order_pct=0.01` of trade value. Exact
+    formula: `raw = shares * 0.0060`; `capped = min(raw, shares * price * 0.01)`;
+    `fee = max(0.35, capped)`. `commission(shares, price, side)` returns
+    DOLLARS — the unit `Fill.commission` already uses.
+  - 27.1b Optional SELL-side regulatory pass-throughs, `reg_fees=False` by
+    default: SEC Section 31 (~0.0000206 x value) + FINRA TAF ($0.000195/share,
+    capped at $11.90/order) — OFF by default because the $0.0025 pass-through
+    above already estimates regulatory cost and enabling both double-counts it.
+    Toggleable, so the folded and itemised variants can be compared, never
+    guessed.
+  - 27.1c `Policy.cost_model: str = "ibkr-tiered"` (+ `BACKTEST_COST_MODEL`
+    env; `flat` = the old `commission_pct` behaviour), so the venue schedule is
+    a *choice*, not a rewrite. `SimulatedBroker` builds its model from the
+    policy, and `SimulatedBroker(policy, cost_model=...)` stays an injection
+    point for tests and a future real adapter.
+  - 27.1d Wire BOTH fills: entry (`_maybe_enter`) and exit (`_maybe_exit`) call
+    the model, and the dollar result lands in the SAME `Fill.commission` field —
+    no protocol change. The zero-cost "report the nominal R" shortcut keys off
+    the model (`charges_anything`), so it can never fire on a cost-bearing run.
+  - 27.1e Exposure: `--cost-model` on the harness CLI + a Manager widget; the
+    `costs` block of every report carries the model name and its parameters.
+  - Verify: `contracts.py` self-check asserts the formula at its edges — 100
+    shares @ $50 = $0.60 exactly; 1 share @ $20 = the $0.35 floor; 100,000
+    shares @ $0.10 hits the 1% cap ($100, not $600); a SELL adds SEC+TAF only
+    with `reg_fees=True`; TAF stops at $11.90. `test_harness.py` green, and a
+    replayed trade's `commission` equals the model's dollars.
+- [ ] Task 27.2: **Multi-session trigger window** — `Policy.trigger_sessions`
+  1 -> 3 (the live contract and the replay move together: the field is frozen in
+  `strategy_core.Policy` and both engines read it), env
+  `BACKTEST_TRIGGER_SESSIONS`, harness `--trigger-sessions`, Manager "trigger
+  window" slider. The countdown stays the broker's bookkeeping
+  (`pending[t]["left"]`), never a rule — `trigger_price` still only returns
+  `gap-open` / `trigger` / `no-breakout`.
+  - Verify: a signal that breaks on day 2 or 3 FILLS; one that never breaks
+    still expires and its rejection detail names all 3 sessions; `gap-open`
+    still cancels on any of the 3 days (never chased).
+- [ ] Task 27.3: **ATR trailing stop ON by default** — `Policy.trail_atr`
+  0.0 -> 2.0 with `trail_activate_r=1.0` (the trail only engages once the trade
+  is 1R in profit). The ratchet reads surviving highs only
+  (`position.high_water`, set from PRIOR bars) so it cannot look ahead, and it
+  only ever moves UP.
+  - Verify: `strategy_core.py` self-check asserts the stop ratchets
+    monotonically and never loosens on a pullback; a synthetic +2R-then-reverse
+    trade exits above its initial stop instead of at -1.0R; the WDC/SHOP/SCCO
+    shape (MFE then round-trip) exits >= 0R.
+- [ ] Task 27.4: **Break-even rule** — new `Policy.breakeven_at_r: float = 1.0`
+  (0 = off) implemented in the ONE place stops are decided
+  (`strategy_core.exit_decision`) as a FLOOR: `eff = max(stop, entry when
+  open_r >= breakeven_at_r, trail)`, reported with its own `exit_reason`
+  ("break-even stop") so the report and Task 21.2's why-block can name which
+  rule saved the trade. Env `BACKTEST_BREAKEVEN_AT_R`, harness
+  `--breakeven-at-r`, Manager widget.
+  - Verify: at exactly +1.0R the effective stop equals the entry price; a trade
+    that reaches +1.0R then reverses exits at ~0R (never < -0.2R after costs);
+    a trade that never reaches +1.0R keeps its untouched initial stop.
+- [ ] Task 27.5: **ADR floor calibration** — `STAGE2_ADR_MIN` default 3.0 -> 2.2
+  in `stage2_precision.py` (the production gate: one default, documented) plus
+  the dashboard default, and a real `--adr-min` flag on the harness that
+  overrides the production module's constant at runtime and says so, rather
+  than duplicating the gate in the adapter.
+  - Verify: `squeeze;adr` rejections fall; a 2.2-3.0% ADR large-cap leader that
+    used to be rejected reaches Stage 2; the gate's own self-check passes at
+    both the new default and an explicitly-set 3.0.
+- [ ] Task 27.6: **Re-run verification (the whole point)** — replay 2024 through
+  `backtest_harness.py` with 27.1-27.5 applied, same universe / window / cost
+  basis as the -1.49% run, and publish the side-by-side: Total R, Win Rate,
+  Expectancy, Sharpe, max drawdown, trade count, plus a per-trade MFE-vs-exit
+  table proving the round-trip losses are gone. The numbers go in this file's
+  status line whichever way they land — a knob that lowers total R honestly is
+  a result, not a failure.
+  - Verify: same command, only the policy differing; every trade with
+    MFE >= 1.5R exits above -0.5R; the report opens clean in the dashboard.
+- [ ] Task 27.7: **SSOT + UI hygiene** — the Manager exposes all six knobs
+  (`--trigger-sessions`, `--trail-atr`, `--trail-activate-r`,
+  `--breakeven-at-r`, `--adr-min`, `--cost-model`) as real flags *and* env, the
+  printed command shows every one of them, presets carry them, and the legacy
+  `backtest.py` is documented as deliberately NOT updated (it keeps its own
+  flat-% `COMMISSION_PCT` / `TRIGGER_SESSIONS` globals and exists for
+  one-release comparison only).
+  - Verify: dashboard headless sweep clean; the printed command contains every
+    knob; the legacy engine's flat-% path is untouched.
