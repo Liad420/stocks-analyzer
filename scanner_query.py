@@ -24,6 +24,11 @@ Column notes (live-probed 2026-09-13, tradingview-screener==3.0.0):
   * earnings_date is accepted but all-null on america — the earnings
     exclusion therefore degrades gracefully: rows carry earnings_date=None
     and Stage 2 (Task 20.2) skips the exclusion with a warning.
+  * sector IS carried (live-probed 2026-09-16: "Electronic Technology",
+    "Technology Services", "Finance") and rides in every row dict for the
+    Task 22.8 exposure caps and the backtest's sector report. It stays
+    OPTIONAL — absent/all-null degrades to None plus one warning, never a
+    failed scan (the same posture as earnings_date).
   * +DI/-DI are the TV columns ADX+DI / ADX-DI.
 
 Standalone verification (python scanner_query.py):
@@ -63,6 +68,7 @@ TV_REQUIRED = (
     "price_52_week_high", "price_52_week_low",
 )
 TV_EARNINGS = "earnings_date"             # optional (all-null on america)
+TV_SECTOR = "sector"                      # optional (feeds sector exposure)
 # NOTE: never select 'ticker' — tradingview-screener auto-prepends it, and
 # selecting it again creates a DUPLICATE column (df['ticker'] then returns
 # a DataFrame, not a Series). watchlists.py never selects it either.
@@ -111,7 +117,7 @@ def query_stage1_universe() -> dict:
         ScreenerQueryError: request failed or 0 rows (never silent-empty).
         ScreenerColumnError: a required column is missing / all-null.
     """
-    cols = list(TV_BASE_COLS) + list(TV_REQUIRED) + [TV_EARNINGS]
+    cols = list(TV_BASE_COLS) + list(TV_REQUIRED) + [TV_EARNINGS, TV_SECTOR]
     query = (
         Query()
         .set_markets("america")
@@ -155,6 +161,16 @@ def query_stage1_universe() -> dict:
               "(roadmap Task 19.3 fallback)", flush=True)
 
     raw_earn = (df[TV_EARNINGS] if earnings_ok else None)
+    # --- sector: OPTIONAL (Phase 24). Never in TV_REQUIRED: a feed that stops
+    # carrying it must degrade to "unclassified" in the exposure report, not
+    # fail-closed and blank the whole universe. Probed live 2026-09-16:
+    # "Electronic Technology" / "Technology Services" / "Finance".
+    sector_ok = TV_SECTOR in df.columns and df[TV_SECTOR].notna().sum() > 0
+    if not sector_ok:
+        print("[scanner_query] WARNING: sector unavailable — sector exposure "
+              "will report 'unclassified' (dashboard-only degradation)",
+              flush=True)
+    raw_sector = (df[TV_SECTOR] if sector_ok else None)
     rows = []
     for i, r in df.iterrows():
         rows.append({
@@ -171,6 +187,9 @@ def query_stage1_universe() -> dict:
             "minus_di": _f(r["ADX-DI"]),
             "high_52w": _f(r["price_52_week_high"]),
             "low_52w": _f(r["price_52_week_low"]),
+            "sector": (str(raw_sector[i]) if raw_sector is not None
+                       and raw_sector[i] is not None
+                       and str(raw_sector[i]) != "nan" else None),
             "earnings_date": (str(raw_earn[i])
                               if raw_earn is not None
                               and raw_earn[i] is not None
