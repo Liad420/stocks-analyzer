@@ -1,10 +1,10 @@
 ﻿"""
-Bulk Stock Scanner â€” multi-pattern (O'Neil-style) via tradingview-mcp
+Bulk Stock Scanner — multi-pattern (O'Neil-style) via tradingview-mcp
 =====================================================================
 
 Spawns the LOCAL tradingview-mcp server over stdio and calls its MCP tools to
 fetch daily OHLCV history AND the top-100 US stock universe (stock_screener)
-â€” no yfinance / external API calls are made from this script; every data
+— no yfinance / external API calls are made from this script; every data
 request goes through the MCP boundary.
 
 Universe:
@@ -17,11 +17,11 @@ Patterns evaluated per ticker (patterns.py):
 The best-ranked match (FOUND > DEVELOPING, then pattern significance) wins.
 
 Output:
-  * Terminal table â€” ticker / price / pattern / status / reason
+  * Terminal table — ticker / price / pattern / status / reason
   * Interactive Plotly charts for every RELEVANT ticker -> charts/*.html
     plus a charts/index.html overview page
   * Every RELEVANT ticker inserted into scanner_results.db
-    (table relevant_patterns â€” created if missing)
+    (table relevant_patterns — created if missing)
 
 Run with the tradingview-mcp venv python (it ships the `mcp` client SDK):
 
@@ -141,7 +141,7 @@ async def fetch_universe(session: ClientSession) -> list[str]:
               f"+ {len(ETF_LIST)} ETFs = {len(merged)} tickers\n")
         return merged
     except Exception as e:
-        print(f"stock_screener unavailable ({str(e)[:80]}) â€” "
+        print(f"stock_screener unavailable ({str(e)[:80]}) — "
               f"falling back to the hardcoded watchlist\n")
         merged = WATCHLIST + [t for t in ETF_LIST if t not in WATCHLIST]
         return sorted(set(merged))
