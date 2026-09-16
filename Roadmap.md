@@ -2,7 +2,7 @@
 
 *Instructions for Cline: Follow these phases sequentially. Mark tasks with `[x]` when completed and tested. Pause and ask the user for confirmation before starting a new Phase.*
 
-*Last updated 2026-09-15 - Task 20.5/20.6 done (backtest with year windows + taken/rejected reporting), Task 20.7 opened (signal-frequency calibration with measured numbers), Task 21.6 BUILT (`dashboard.py` Streamlit control screen: backtest explorer + live trades + Manager with every knob, presets and screen settings; streamlit==1.64.0 added with the user's OK). PHASE 21 RE-SCOPED to autonomous-first execution (informational rich alerts, why entry/stop/target, trailing-SL notices) behind `EXECUTION_MODE=auto|manual`, with new Task 21.5 (trail notifications). NEXT UP: Task 21.2 (`trade_rationale.py` - the why-block behind every entry, stop, target and trail move). Phases 25-26 unchanged (25 stays the cloud/basic-auth version of this dashboard; 26.5's parameter tuner now has a live home).*
+*Last updated 2026-09-16 - SSOT BACKTEST ENGINE: `backtest_harness.py` (149 -> ~600 lines) + `strategy_core.py` (pure rules) + `contracts.py` (execution port + `SimulatedBroker`/`LiveBroker`) now back the dashboard, which the old 1,812-line `backtest.py` could not do without duplicating every rule. Bit-identical funnel vs the legacy script on the same tickers, with the ONE documented fix (legacy applied entry slippage twice). Year windows (`--year/--years/--from/--to`), benchmark comparison (SPY/QQQ/IWM by default, ANY symbol incl. ^GSPC/^IXIC/^RUT, rebased to % from the window's first close; validated against the real 2023/2024 index returns), `--universe-file`, `--mcap-mode`, `--bench`, per-ticker funnel, exit-reason rationale log and a biases block are all in the report the Backtest view renders; the dashboard's engine selector keeps the legacy script one click away for comparison. Task 21.7 opened (the four-push Telegram cadence: digest -> entries with SL/TP -> exit pushes naming which stop/target fired with $ and R -> daily roll-up).
 
 ## Phase 1: Foundation & Safe State
 - [x] Task 1.1: Create/verify `.gitignore` (ensure `.env`, `*.db`, `__pycache__/`, `charts/` are ignored). ✅ Done & committed with the roadmap initialization.
@@ -508,6 +508,32 @@ with the PC off (Phases 21.4 + 24).
   -> `ok`, page -> HTTP 200). Verify: a bare-mode smoke test executed EVERY view on a real multi-window payload with
   zero exceptions, plus assertions on the data layer (window splitting, frames, command/env building, read-only DB
   path). Read-only by design: no writes to trades.db, no order buttons anywhere.
+
+- [ ] Task 21.7 *(new - added 2026-09-16, user request: "tell me what the bot is doing, in money")*: The FOUR-PUSH Telegram
+  cadence, as one contract rather than four unrelated messages. Every push is informational (EXECUTION_MODE=auto) and
+  every number in it is the number `trade_rationale` (21.2) produced - never re-derived in the notifier.
+  1. **Watchlist digest** (EXISTS - Service A, Phase 20): the day's full accepted list with each name's gate values.
+  2. **Entry push** (Task 21.3): ticker + which entry fired, the armed level vs the fill, shares, **stop and target as
+     prices AND as "% from entry" AND as "$ at risk / $ to target"**, plus the plan (trail rule, time exit). This is the
+     "which entries he made and where are the SL/TP" message.
+  3. **Exit push** (NEW - this task): on EVERY close, one message naming WHICH exit fired - `STOP`, `TRAILING STOP`
+     (with old -> new stop, since 21.5 already sends each trail move), `TARGET`, `TIME EXIT` or `MANUAL` - with the
+     realized result in the two units that matter: **$ P/L (gross, commission, net) and R multiple**, entry/exit prices
+     and dates, sessions held, and the outcome against the index over the same window (e.g. "AMD +2.42R +$412 net,
+     held 7 sessions; SPY +0.8% over the same window"). A loss says "lost $X (-1.01R)" as plainly as a win says
+     "made $Y (+2.42R)": no euphemisms, no missing signs.
+  4. **Daily/weekly roll-up** (Task 22.6 already specifies the daily open+closed summary): day and week P&L in $ and R,
+     win rate, open positions with unrealized R, and the running "vs SPY" line so a bad week is visible next to the
+     index rather than in isolation.
+  Edges: a push must be idempotent per (trade id, event) so a restart cannot double-send; a FAILED send is retried,
+  logged, and NEVER unwinds or blocks a placement (21.3's rule, reused); never split a number across chunks (Telegram's
+  4096 limit); if a value is unknown (missing commission, no index data) print `n/a` - never `$0`, which would read as
+  a real result. Implementation: one `notifier.send_exit_alert(trade, rationale, bench=None)` called from the SINGLE
+  exit path (contracts' exit handling -> `trade_store.record_exit` -> notify), so live and backtest describe an exit
+  with the same words and the same arithmetic.
+  Verify: offline stub asserts the exact strings/fields for all four exit reasons (incl. a trailing-stop loss and a
+  n/a case), that gross - commissions == net, that R matches `trade_store`'s recorded `pnl_r`, and that a duplicate
+  event sends once; then one live paper trade per exit reason (stop, trail, target) with the messages read on a phone.
 
 ## Phase 22: Service B — Swing Execution Engine (16:25 IDT -> market close) [Milestone 10]
 *New dependency `ib_insync` (or the maintained `ib_async` fork as a drop-in) —
