@@ -935,28 +935,69 @@ logic; gap-through-target locks the MOC-equivalent gain at next open.*
     passes `Policy.from_env()`; 27.6's round-trip floor satisfied; strategy_core /
     contracts / test_harness / dashboard self-checks all green; no source file
     changed by this task (measurement only).
-- [ ] Task 27.9 *(opened by 27.8's measurement — the leak moved, it did not
-  close)*: **the remaining negative expectancy is an ENTRY/EXIT-GEOMETRY problem,
-  not a trail problem.** 27.8 exhausted the trail dimension: at the retained
-  defaults the arithmetic is win_rate x avg_win vs (1 - win_rate) x avg_loss =
-  0.42 x 0.98R - 0.58 x 0.93R = -0.127R, and the same identity holds in 2023 with
-  a POSITIVE sign (0.43 x 1.26 - 0.57 x 0.85 = +0.057R). To break even at a 42%
-  win rate the average win must reach **+1.28R**; it is at 0.98R, because the
-  2.5R target fills on only **2 of 19** trades — a 2.5R target on a 1.5xATR stop
-  demands a 3.75xATR move. So the open levers are (each its own measured task,
-  none of them a trail value):
-    (a) `target_r` 2.5 -> 2.0 (or a RATCHETED target: 2.0R while the trail is
-        unarmed, 2.5R once it is) — make the target reachable so winners realise;
-    (b) a partial scale-out at +2R, trail the remainder (NEW mechanism, so a new
-        task, and 27.8's sweep says it must not arm earlier than +2R);
+- [x] Task 27.9 ✅ Measured 2026-09-16 *(target_r dimension CLOSED; default
+  flip pending user decision)*: **the remaining negative expectancy is an
+  ENTRY/EXIT-GEOMETRY problem, not a trail problem.** 27.8 exhausted the trail
+  dimension: at the retained defaults the arithmetic is win_rate x avg_win vs
+  (1 - win_rate) x avg_loss = 0.42 x 0.98R - 0.58 x 0.93R = -0.127R, and the same
+  identity holds in 2023 with a POSITIVE sign (0.43 x 1.26 - 0.57 x 0.85 =
+  +0.057R). To break even at a 42% win rate the average win must reach **+1.28R**;
+  it is at 0.98R, because the 2.5R target fills on only **2 of 19** trades.
+
+  The `target_r` lever was swept over BOTH windows (27.9's own rule), one
+  process, one snapshot, one fetch — 3 configs, `--target-r` only, every other
+  value at its shipped default:
+
+  | config | window | trades | win% | total R | expectancy | Sharpe | PF | avg win R | target exits | BE | trail | stop | worst MFE >= 1.5R |
+  |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+  | 2.5R (shipped) | 2023 | 21 | 43% | +1.12 | +0.05 | +0.24 | 1.16 | 1.26 | 4 | 2 | 5 | 10 | +0.20 |
+  | 2.5R (shipped) | 2024 | 19 | 42% | -2.36 | -0.12 | -0.38 | 0.75 | 0.98 | 2 | 1 | 6 | 10 | +0.20 |
+  | | **2-year** | **40** | | **-1.24** | **-0.03** | | | | | | | | |
+  | 2.0R — 27.9(a) | 2023 | 21 | 43% | -0.82 | -0.04 | -0.01 | 0.96 | 1.05 | 4 | 2 | 5 | 10 | +0.20 |
+  | 2.0R — 27.9(a) | 2024 | 19 | 42% | -2.25 | -0.12 | -0.38 | 0.76 | 1.00 | 3 | 1 | 5 | 10 | +0.20 |
+  | | **2-year** | **40** | | **-3.08** | **-0.08** | | | | | | | | |
+  | **3.0R** | 2023 | 21 | 43% | **+1.73** | **+0.08** | **+0.31** | **1.22** | 1.33 | 3 | 2 | 6 | 10 | +0.20 |
+  | **3.0R** | 2024 | 19 | 42% | **-1.38** | **-0.07** | **-0.23** | **0.84** | 1.11 | 2 | 1 | 6 | 10 | +0.20 |
+  | | **2-year** | **40** | | **+0.35** | **+0.01** | | | | | | | | |
+
+  Four findings:
+    1. **27.9(a) IS REFUTED — and in the direction opposite to the guess.
+       Lowering the target to 2.0R is the WORST of the three (-3.08R).** The exit
+       columns say why: target exits went 4 -> 4 (2023) and 2 -> 3 (2024), i.e.
+       lowering the target did NOT make trades realise, it only CAPPED the ones
+       that were already going to. The win rate is IDENTICAL at 43%/42% across all
+       three configs — so the losers are lost at the stop/trail, which `target_r`
+       cannot touch at all. avg win fell 1.26R -> 1.05R (2023) for nothing.
+    2. **The correct direction is the OPPOSITE: RAISE it.** 2.5 -> 3.0 is the
+       FIRST configuration in Phase 27 to make the 2-year expectancy POSITIVE
+       (+0.35R over 40 trades, +0.01R/trade, vs -1.24R / -0.03R), and the first
+       candidate to improve **BOTH** windows (2023 +1.12 -> +1.73, 2024 -2.36 ->
+       -1.38). That passes 27.9's own "must win both years" bar — the exact test
+       27.8's winner A failed. Sharpe AND profit factor improve in BOTH years
+       (+0.24 -> +0.31 and 1.16 -> 1.22 in 2023; -0.38 -> -0.23 and 0.75 -> 0.84
+       in 2024), and the stop count is UNCHANGED at 10 in each year, so it is not
+       buying the improvement by simply holding longer.
+    3. **The honest caveat, stated because it matters: 40 trades and a
+       ~0.04R/trade edge sits INSIDE noise** (~0.19R standard error). The case for
+       3.0R is cross-window CONSISTENCY across four metrics, not statistical
+       significance. This must not be oversold as a proven edge, and it is why the
+       `Policy.target_r` default flip is left to the user rather than applied
+       unilaterally.
+    4. The 27.6 round-trip floor is PASSED by all three configs on BOTH windows
+       (8 hot trades each, worst +0.20R).
+
+  Still open (untouched — none of them `target_r` values):
+    (b) a partial scale-out at +2R, trail the remainder (NEW mechanism; 27.8 says
+        it must not arm earlier than +2R);
     (c) entry QUALITY: 2023 wins and 2024 loses on identical rules — test a
-        regime gate (e.g. only arm when SPY is above its 50-day, or a breadth
-        floor) rather than another stop tweak;
-    (d) `stop_atr` 1.5 -> 1.2/2.0 — changes the R denominator, so it is tested
-        AFTER (a), never at the same time.
-  - Constraint: **measure over 2023 AND 2024 together, always** — 27.8 proved a
-    single-window ranking picks curve-fits. A candidate that wins one year and
-    loses the other is a rejection, not a winner.
-  - Verify: a two-window table per candidate recorded in this file; any change
-    to `Policy` defaults re-run through the full self-check set; the 27.6
-    round-trip floor still satisfied on BOTH windows.
+        regime gate (SPY above its 50-day, or a breadth floor). This is now the
+        largest untested dimension, since 3 configs x 2 stops x 2 years all
+        produced the SAME 10-stop-per-year pattern;
+    (d) `stop_atr` 1.5 -> 1.2/2.0 — the next value to sweep, and per this task's
+        own rule it is tested only AFTER `target_r` is settled, on top of it.
+  - Constraint (kept): **measure over 2023 AND 2024 together, always** — 27.8
+    proved a single-window ranking picks curve-fits.
+  - Verify: two-window table above recorded in this file ✅; the 27.6 round-trip
+    floor satisfied on BOTH windows ✅; no source file changed by this task ✅
+    (measurement only — `Policy.target_r` is still 2.5). A default change, if the
+    user approves one, must still be re-run through the full self-check set.
