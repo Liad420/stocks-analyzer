@@ -73,9 +73,10 @@ KNOB_ENV = {
 
 # `limit` is the backtest's UNIVERSE SAMPLE (today's top-mcap names), NOT the
 # daily watchlist cap - policy.watchlist_cap (15) is that, and it is applied
-# after the gates. LIVE scans the whole ~400-name screener page and only then
-# keeps the top 15 by RS, so a 15-name sample is ~4% of live breadth and makes
-# a 0-trade year statistically normal (measured 2026-09-16, 2024 window:
+# AFTER the gates. LIVE scans the screener page (SCREENER_UNIVERSE_CAP = 1500)
+# and only then keeps the top 15 by RS, so a 15-25 name sample is ~1-2% of live
+# breadth, which is exactly what makes a 0-2 trade year statistically normal
+# (measured 2026-09-16, same 2024 window, same engine, gates and costs:
 # 25 names -> 20 signals / 2 fills, 100 names -> 71 signals / 8 fills).
 DEFAULT_CFG = {
     "limit": 100, "span": "20y", "warmup": 260, "step": 1,
@@ -605,8 +606,9 @@ def view_manager(cfg):
             limit = st.slider("universe sample (today's top-mcap names)", 3, 400,
                               int(cfg["limit"]),
                               help="the number of names the backtest SCANS. "
-                                   "LIVE scans the whole ~400-name screener page "
-                                   "and then keeps the top 15 by Mansfield RS "
+                                   "LIVE scans the screener page (up to 1,500 "
+                                   "names, SCREENER_UNIVERSE_CAP) and then keeps "
+                                   "the top 15 by Mansfield RS "
                                    "(that cap is `watchlist cap` in the strategy "
                                    "column). A small sample is the #1 reason a "
                                    "year shows 0-2 trades: measured 2024 window, "
