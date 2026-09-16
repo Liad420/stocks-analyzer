@@ -29,3 +29,13 @@ dashboard_settings.json
 dashboard_presets.json
 *.db-wal
 *.db-shm
+
+# Scratch probes (Cline throwaways: _compare.py, _probe_*.py, _bt_fid.*, _t.json)
+# and the vendored TradingView MCP server (its own git repo + 536 MB .venv -
+# it is a local dependency, not part of this project's history).
+_*.py
+_*.json
+_*.log
+_*.err
+_*.txt
+tradingview-mcp/
