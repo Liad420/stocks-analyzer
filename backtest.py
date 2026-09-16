@@ -1,11 +1,11 @@
 """
-Local strategy validation â€” headless daily backtest (Phase 20, Task 20.5).
+Local strategy validation — headless daily backtest (Phase 20, Task 20.5).
 ==========================================================================
 Runs the LIVE Service A strategy over the SAME 2y MCP daily frames Service A
 already fetches (NO new data source) and prints the exact reason for every
 gate decision, so each taken or skipped trade is auditable line by line.
 
-Pipeline â€” every gate is the production code, nothing re-implemented:
+Pipeline — every gate is the production code, nothing re-implemented:
     SPY regime gate      stage1_filter.spy_regime_ok
     Stage 1 macro gates  stage1_filter.filter_row      (row = build_row())
     Stage 2 precision    stage2_precision.stage2_evaluate (squeeze + raw
@@ -18,19 +18,19 @@ Pipeline â€” every gate is the production code, nothing re-implemented:
 
 Row building: the scanner's SMA/ADX/52w columns are computed LOCALLY per
 historical date (the live path reads them from TradingView). Indicator math is
-reused, never rewritten â€” ADX/+DI/-DI come straight out of
+reused, never rewritten — ADX/+DI/-DI come straight out of
 patterns.quantitative.adx_dmi_gate's own metrics; SMA/52w-range/avg-volume are
 pandas one-liners.
 
 Deliberate backtest simplifications (each marked at its site):
-  * market_cap is not a historical series in the free feed â€” today's value
+  * market_cap is not a historical series in the free feed — today's value
     rides along on every bar and the universe is today's top-mcap list, so
     survivorship/look-ahead bias is inherent (ceiling: a backtest, not a
     promise; upgrade path = point-in-time mcap from a paid feed);
-  * earnings_date is all-null on the free feed (Task 19.3) â€” the earnings
+  * earnings_date is all-null on the free feed (Task 19.3) — the earnings
     exclusion is a no-op here exactly as it is live, so nothing is hidden;
   * capital is modelled in R multiples at RISK_PCT=1% of equity compounded in
-    exit order â€” no concurrent-notional model and no share rounding
+    exit order — no concurrent-notional model and no share rounding
     (risk_engine.py owns sizing, Task 22.3);
   * MAX_HOLD_DAYS time exit (env, default 60, 0 = hold to end of data) closes
     trades the live swing engine would still be holding: it exists so a
@@ -112,6 +112,100 @@ MAX_COIL_WIDTH_PCT = float(os.environ.get("BACKTEST_MAX_COIL_PCT", "0"))
 TRIGGER_SESSIONS = max(1, int(os.environ.get("BACKTEST_TRIGGER_SESSIONS", "1")))
 SMA200_WINDOW = 200             # stack + slope series (service_a owns the span)
 LOOKBACK_252 = 252              # 52-week window
+
+# --- pipeline-fidelity knobs (Task 20.8) ------------------------------------
+# The LIVE funnel does not trade every signal it finds: service_a sorts the
+# Stage-2 survivors by Mansfield RS DESCENDING and keeps only WATCHLIST_MAX
+# (15) of them, and Service B may only act on that watchlist. A backtest that
+# trades every survivor therefore over-counts trades and mis-states profit.
+# 0 = off (historical behaviour: trade every signal).
+WATCHLIST_CAP = int(os.environ.get("BACKTEST_WATCHLIST_CAP", "15"))
+# Round-trip costs. Live paper/live fills pay both, so a zero-cost backtest
+# silently overstates every winner. Defaults are 0 only so that the existing
+# self-test vectors and earlier reports stay reproducible - the Manager screen
+# and the CLI default them to the realistic 0.05% / 0.10%.
+COMMISSION_PCT = float(os.environ.get("BACKTEST_COMMISSION_PCT", "0"))
+SLIPPAGE_PCT = float(os.environ.get("BACKTEST_SLIPPAGE_PCT", "0"))
+# Volatility trailing stop: once the trade is TRAIL_ATR_ACTIVATE_R R in
+# profit, the stop ratchets to (highest high since entry) - TRAIL_ATR*ATR14
+# and never loosens. 0 = off. Mirrors the Task 22.6 exit management.
+TRAIL_ATR = float(os.environ.get("BACKTEST_TRAIL_ATR", "0"))
+TRAIL_ACTIVATE_R = float(os.environ.get("BACKTEST_TRAIL_ACTIVATE_R", "1.0"))
+# Historical market cap. "today" = the scanner's mcap on every bar (the only
+# value upstream gives us - mildly survivorship-tilted); "scaled" = today's
+# mcap re-priced to that bar's close, i.e. constant shares outstanding (a
+# better approximation, still an approximation); "none" = drop the mcap gate.
+MCAP_MODE = os.environ.get("BACKTEST_MCAP_MODE", "today").strip().lower()
+MCAP_MODES = ("today", "scaled", "none")
+# "gate disabled" value: finite, so stage1_filter._num() keeps it (inf/NaN
+# would fail closed and reject every bar).
+MCAP_OFF_SENTINEL = 1e30
+# Cache the MCP fetches in bars_cache.db (Task 20.8). A full-universe run pulls
+# ~400 tickers x up to 30y, which is far too slow to redo on every tweak; the
+# cache makes re-runs and extra year windows nearly free. --no-cache forces the
+# raw MCP path (and --refresh-cache refetches everything once).
+USE_CACHE = os.environ.get("BACKTEST_USE_CACHE", "1").strip().lower() \
+    not in ("0", "false", "no", "off")
+QUIET = False                  # set by --quiet; gates module-level progress
+
+
+def _print(*args) -> None:
+    """Progress printer that respects --quiet (report output never uses it)."""
+    if not QUIET:
+        print(*args, flush=True)
+
+
+def scaled_mcap(mcap_today, close_today, close_at_bar):
+    """Today's market cap re-priced to a historical close (constant shares).
+
+    mcap = shares x price, so holding today's share count constant and moving
+    the price is the closest available stand-in for a historical market cap:
+    it removes the "a stock that halved is still worth 1e9" error that plain
+    ``today`` mcap makes. It is still an approximation (buybacks/issuance are
+    invisible to us) and is reported as one in the report's ``biases`` block.
+    """
+    try:
+        if not mcap_today or not close_today or not close_at_bar:
+            return None
+        return float(mcap_today) * (float(close_at_bar) / float(close_today))
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def universe_rows(universe, tickers=None, limit=None, all_rows=False,
+                  universe_file=None, printer=None):
+    """The traded universe: the screener's own rows, filtered to your ask.
+
+    The live funnel consumes EVERY screener row (the server-side price/mcap/vol
+    gates already ran upstream); ``all_rows`` is that behaviour. Without it,
+    ``limit`` would slice the market-cap-descending list and quietly turn the
+    backtest into "the N biggest companies today" - the population least likely
+    to produce fresh Stage-2 breakouts. ``universe_file`` overrides the list
+    entirely, which is the only way to test a POINT-IN-TIME (historical)
+    membership list instead of today's.
+    """
+    say = printer or (lambda *_a: None)
+    rows = list((universe or {}).get("rows") or [])
+    if universe_file:
+        want = []
+        with open(universe_file, encoding="utf-8") as fh:
+            for line in fh:
+                t = line.strip().strip('",').split(",")[0].strip().upper()
+                if t and not t.startswith("#"):
+                    want.append(t)
+        want = list(dict.fromkeys(want))
+        have = {str(r["ticker"]).upper(): r for r in rows}
+        # keep the screener's own row when it exists (mcap/sector), else a
+        # minimal row so the ticker is still fetched and gated on its bars
+        rows = [have.get(t, {"ticker": t, "market_cap": None}) for t in want]
+        say(f"[universe] {len(rows)} tickers from {universe_file}")
+        return rows
+    if tickers:
+        want = {t.strip().upper() for t in tickers if t.strip()}
+        return [r for r in rows if str(r["ticker"]).upper() in want]
+    if not all_rows and limit is not None:
+        return rows[:limit]
+    return rows
 
 
 def _span_years(span: str) -> float | None:
@@ -281,22 +375,40 @@ def _sma_last(hist: pd.DataFrame, span: int):
 
 
 def build_row(frame: pd.DataFrame, i: int, ticker: str,
-              market_cap: float | None = None) -> dict:
+              market_cap: float | None = None, mcap_mode: str | None = None,
+              close_today: float | None = None) -> dict:
     """Scanner-shaped row at bar ``i`` -> stage1_filter consumes it unchanged.
 
     Same keys as scanner_query rows. Every value comes off the bars up to and
     including ``i`` (no look-ahead); ``market_cap`` is carried from today's
-    snapshot (see the module docstring â€” no historical mcap exists upstream).
+    snapshot (see the module docstring — no historical mcap exists upstream).
     ADX/+DI/-DI come from the detector's own metrics, so the numbers match the
     live path's indicator family.
     """
     hist = frame.iloc[:i + 1]
     win = hist.iloc[-LOOKBACK_252:]
     adx_m = adx_dmi_gate(hist).metrics or {}
+    _mode = (mcap_mode or MCAP_MODE)
+    if _mode == "none":
+        _mcap = MCAP_OFF_SENTINEL            # explicit request: gate disabled
+    elif _mode == "scaled":
+        _mcap = scaled_mcap(market_cap,
+                            close_today if close_today
+                            else float(frame["close"].iloc[-1]),
+                            float(hist["close"].iloc[-1]))
+    else:
+        _mcap = market_cap
+    if _mcap is None:
+        # No market cap for this name (e.g. a --universe-file ticker the
+        # screener does not carry today). stage1_filter is FAIL-CLOSED, so
+        # passing None would reject every single bar; instead the one gate we
+        # cannot evaluate is skipped and the ticker is named in the report's
+        # mcap_unavailable list - a visible degradation, never a silent one.
+        _mcap = MCAP_OFF_SENTINEL
     return {
         "ticker": ticker,
         "close": float(hist["close"].iloc[-1]),
-        "market_cap": market_cap,
+        "market_cap": _mcap,
         "avg_vol_50d": (float(hist["volume"].iloc[-50:].mean())
                         if len(hist) >= 50 else None),
         "sma50": _sma_last(hist, 50),
@@ -307,7 +419,7 @@ def build_row(frame: pd.DataFrame, i: int, ticker: str,
         "minus_di": adx_m.get("minus_di14"),
         "high_52w": float(win["high"].max()),
         "low_52w": float(win["low"].min()),
-        "earnings_date": None,      # all-null upstream (Task 19.3) â€” as live
+        "earnings_date": None,      # all-null upstream (Task 19.3) — as live
     }
 
 
@@ -326,11 +438,12 @@ def stage2_reason(verdict: dict) -> str:
 
 def signals(ticker: str, frame: pd.DataFrame, spy: pd.DataFrame,
             market_cap: float | None = None, warmup: int | None = None,
-            step: int | None = None, log=None, reject_counts=None) -> list:
+            step: int | None = None, log=None, reject_counts=None,
+            mcap_mode: str | None = None, close_today: float | None = None) -> list:
     """Walk the bars: SPY gate -> Stage 1 -> Stage 2, one rationale line each.
 
     Evaluation bar ``i`` only ever sees bars 0..i (no look-ahead). Returns the
-    ACCEPTED signals as dicts; every decision â€” accepted or rejected â€” goes to
+    ACCEPTED signals as dicts; every decision — accepted or rejected — goes to
     ``log`` as a line, so the report is a complete audit trail.
 
     ponytail: indicators are re-evaluated per bar (O(n^2) per ticker inside the
@@ -342,12 +455,12 @@ def signals(ticker: str, frame: pd.DataFrame, spy: pd.DataFrame,
     step = STEP if step is None else step
     start = max(warmup, 1)
     if spy is None:
-        raise RuntimeError("SPY frame missing â€” the regime gate and Mansfield "
+        raise RuntimeError("SPY frame missing — the regime gate and Mansfield "
                            "RS need a benchmark; aborting instead of scoring "
                            "blind")
     if len(frame) <= start:
         say(f"{ticker} | REJECTED: only {len(frame)} bars (< warmup "
-            f"{warmup} + 1) â€” not enough history to evaluate")
+            f"{warmup} + 1) — not enough history to evaluate")
         return []
     spy_closes = [float(v) for v in spy["close"].tolist()]
     out = []
@@ -360,9 +473,9 @@ def signals(ticker: str, frame: pd.DataFrame, spy: pd.DataFrame,
         if not ok:
             _bump(reject_counts, f"regime: {why}")
             say(f"{day:%Y-%m-%d} {ticker} | REJECTED: market regime gate "
-                f"({why} â€” the live funnel aborts the whole day here)")
+                f"({why} — the live funnel aborts the whole day here)")
             continue
-        row = build_row(frame, i, ticker, market_cap)
+        row = build_row(frame, i, ticker, market_cap, mcap_mode, close_today)
         series = service_a.sma200_series(frame.iloc[:i + 1])
         ok, why = stage1_filter.filter_row(row, series)
         if not ok:
@@ -400,6 +513,62 @@ def signals(ticker: str, frame: pd.DataFrame, spy: pd.DataFrame,
     return out
 
 
+def apply_watchlist_cap(sigs: list, cap: int | None = None, log=None,
+                        rejects=None) -> tuple:
+    """Mirror service_a's daily watchlist: keep the top ``cap`` per DATE by RS.
+
+    The live funnel sorts the day's Stage-2 survivors by Mansfield RS
+    descending, truncates to ``WATCHLIST_MAX`` (15) and writes THAT to
+    watchlist_latest.json — Service B may only trade rows inside it. A backtest
+    that trades every survivor therefore over-counts trades and mis-states both
+    trade count and profit, so the same cross-sectional truncation is applied
+    here. Returns ``(kept, displaced)``; every displaced signal is logged with
+    its rank, never silently dropped. ``cap <= 0`` = off (trade them all).
+    """
+    say = _sink(log)
+    cap = WATCHLIST_CAP if cap is None else cap
+    if not cap or cap <= 0:
+        return list(sigs), []
+    by_date: dict = {}
+    for s in sigs:
+        by_date.setdefault(pd.Timestamp(s["signal_date"]), []).append(s)
+    kept, displaced = [], []
+    for day in sorted(by_date):
+        day_sigs = sorted(by_date[day], key=lambda s: -(s.get("rs") or 0.0))
+        for rank, s in enumerate(day_sigs, 1):
+            s["rank"] = rank
+            s["day_signals"] = len(day_sigs)
+            if rank <= cap:
+                kept.append(s)
+                continue
+            displaced.append(s)
+            _reject(rejects, s["ticker"], s, f"watchlist cap ({cap}/day)",
+                    f"ranked #{rank} of {len(day_sigs)} by Mansfield RS "
+                    f"{s.get('rs') or 0.0:.1f} on {day:%Y-%m-%d}; the live "
+                    f"funnel keeps only the top {cap}")
+            say(f"{day:%Y-%m-%d} {s['ticker']} | REJECTED: watchlist cap "
+                f"#{rank}/{len(day_sigs)} (RS {s.get('rs') or 0.0:.1f} — the "
+                f"live watchlist keeps {cap})")
+    return kept, displaced
+
+
+def _net_r(entry_fill, exit_px, risk, exact=None):
+    """R multiple AFTER costs. Zero costs -> the historical arithmetic.
+
+    With commission/slippage set, the entry fills ``SLIPPAGE_PCT`` above the
+    level, the exit fills ``SLIPPAGE_PCT`` below it, and commission is charged
+    on BOTH notional sides - so a winner keeps less and a loser loses more.
+    ``exact`` short-circuits to the nominal value (-1R stop / +2.5R target)
+    when costs are off, keeping every legacy vector bit-identical.
+    """
+    if not COMMISSION_PCT and not SLIPPAGE_PCT:
+        return exact if exact is not None else (exit_px - entry_fill) / risk
+    e_fill = entry_fill * (1 + SLIPPAGE_PCT)
+    x_fill = exit_px * (1 - SLIPPAGE_PCT)
+    cost = COMMISSION_PCT * (e_fill + x_fill)
+    return ((x_fill - e_fill) - cost) / risk
+
+
 def replay(frame: pd.DataFrame, sigs: list, max_hold: int | None = None,
            log=None, rejects=None) -> list:
     """Trade the accepted signals, one position per ticker (no pyramiding).
@@ -407,11 +576,11 @@ def replay(frame: pd.DataFrame, sigs: list, max_hold: int | None = None,
     Entry (Task 22.2/22.5 semantics): the session AFTER the signal must trade
     through ``level`` -> filled at the level; a gap-open above it is skipped
     (the live trigger skips gaps rather than chasing), and a signal whose next
-    session never trades through the level expires â€” the live funnel rebuilds
+    session never trades through the level expires — the live funnel rebuilds
     the watchlist daily, it never chases an old level.
     Exit: stop = entry - 1.5*ATR14, target = entry + 2.5R, first touch wins.
-    An ambiguous bar (both edges touched) is resolved as STOP â€” the worst case
-    â€” because the intra-bar path is unknowable from daily bars. A time exit
+    An ambiguous bar (both edges touched) is resolved as STOP — the worst case
+    — because the intra-bar path is unknowable from daily bars. A time exit
     (max_hold sessions, 0 = hold to the end of the data) is a backtest-only
     assumption, documented in the module docstring.
     """
@@ -425,7 +594,7 @@ def replay(frame: pd.DataFrame, sigs: list, max_hold: int | None = None,
             _reject(rejects, t, sig, "position already open (no pyramiding)",
                     "the live swing engine holds one position per ticker")
             say(f"{sig['signal_date']:%Y-%m-%d} {t} | REJECTED: position "
-                f"already open (no pyramiding â€” Task 22.2)")
+                f"already open (no pyramiding — Task 22.2)")
             continue
         j = sig["signal_idx"] + 1
         if j >= len(frame):
@@ -479,41 +648,68 @@ def replay(frame: pd.DataFrame, sigs: list, max_hold: int | None = None,
                     f"ATR14 {atr} gives no usable stop; the risk engine "
                     f"refuses to guess (Task 22.3)")
             say(f"{sig['signal_date']:%Y-%m-%d} {t} | REJECTED: unusable ATR14 "
-                f"({atr}) â€” refusing to size a trade with no stop")
+                f"({atr}) — refusing to size a trade with no stop")
             continue
         risk = entry - stop
         target = round(entry + TARGET_R * risk, 2)
         trade = {
             "ticker": t, "signal_date": sig["signal_date"],
             "entry_date": frame.index[j], "entry": entry, "stop": stop,
-            "target": target, "atr14": atr, "rs": sig["rs"],
-            "adr_pct": sig.get("adr_pct"), "exit_date": None, "exit": None,
+            "stop_initial": stop, "target": target, "atr14": atr,
+            "rs": sig["rs"], "adr_pct": sig.get("adr_pct"),
+            "rank": sig.get("rank"), "exit_date": None, "exit": None,
             "exit_reason": None, "r": None, "sessions_held": None,
+            "entry_fill": None, "trail_used": False, "mfe_r": None,
             "open": True,
         }
+        # Fill slippage widens the risk actually taken; with zero slippage this
+        # is exactly the old arithmetic (entry_fill == entry, risk unchanged).
+        entry_fill = (entry * (1 + SLIPPAGE_PCT) if SLIPPAGE_PCT else entry)
+        trade["entry_fill"] = entry_fill
+        risk = entry_fill - stop
+        high_water = float(frame["high"].iloc[j])
         say(f"{frame.index[j]:%Y-%m-%d} {t} | TRADE OPEN: entry {entry:.2f} "
             f"stop {stop:.2f} target {target:.2f} (+{TARGET_R:g}R, "
             f"risk {risk:.2f})")
         for k in range(j, len(frame)):
             low = float(frame['low'].iloc[k])
             high = float(frame['high'].iloc[k])
-            hit_stop, hit_target = low <= stop, high >= target
+            # The trailing stop in force at THIS bar was set by the highs of
+            # the PRIOR bars - reading this bar's own high first would be
+            # look-ahead inside the bar. It only ever ratchets UP.
+            eff = stop
+            if (TRAIL_ATR and atr
+                    and (high_water - entry) / risk >= TRAIL_ACTIVATE_R):
+                _tr = round(high_water - TRAIL_ATR * atr, 2)
+                if _tr > eff:
+                    eff = _tr
+                    trade["trail_used"] = True
+            hit_stop, hit_target = low <= eff, high >= target
+            _exact = None
             if hit_stop:
                 # stop-first on an ambiguous bar: worst case, never optimistic
-                reason = ("stop (ambiguous bar â€” stop assumed)"
-                          if hit_target else "stop")
-                trade.update(exit=stop, r=-1.0)
+                if eff > stop:
+                    reason = ("trailing stop (ambiguous bar — trail assumed)"
+                              if hit_target else "trailing stop")
+                else:
+                    reason = ("stop (ambiguous bar — stop assumed)"
+                              if hit_target else "stop")
+                    _exact = -1.0
+                trade.update(exit=eff, stop=eff)
             elif hit_target:
                 reason = "target"
-                trade.update(exit=target, r=TARGET_R)
+                trade.update(exit=target)
+                _exact = TARGET_R
             elif max_hold and (k - j) >= max_hold:
                 reason = f"time exit ({max_hold} sessions)"
-                close_k = float(frame["close"].iloc[k])
-                trade.update(exit=close_k, r=(close_k - entry) / risk)
+                trade.update(exit=float(frame["close"].iloc[k]))
             else:
+                high_water = max(high_water, high)
                 continue
             trade.update(exit_reason=reason, exit_date=frame.index[k],
-                         sessions_held=k - j, open=False)
+                         sessions_held=k - j, open=False,
+                         r=_net_r(entry_fill, trade["exit"], risk, _exact),
+                         mfe_r=(max(high_water, high) - entry_fill) / risk)
             say(f"{frame.index[k]:%Y-%m-%d} {t} | TRADE EXIT ({reason}): "
                 f"{trade['r']:+.2f}R at {trade['exit']:.2f}")
             break
@@ -523,7 +719,8 @@ def replay(frame: pd.DataFrame, sigs: list, max_hold: int | None = None,
                          r=(last - entry) / risk,
                          sessions_held=len(frame) - 1 - j,
                          exit_reason="open at end of data",
-                         exit_date=frame.index[-1])
+                         exit_date=frame.index[-1],
+                         mfe_r=(high_water - entry_fill) / risk)
             say(f"{frame.index[-1]:%Y-%m-%d} {t} | OPEN at end of data: "
                 f"marked {trade['r']:+.2f}R at {last:.2f} (excluded from win "
                 f"rate)")
@@ -541,7 +738,7 @@ def metrics(trades: list, capital: float | None = None,
             risk_pct: float | None = None, start_date=None) -> dict:
     """Equity curve + win rate + R distribution + max drawdown.
 
-    Equity compounds RISK_PCT of current equity per trade, in exit order â€”
+    Equity compounds RISK_PCT of current equity per trade, in exit order —
     i.e. the 1%-risk contract of risk_engine.py (Task 22.3) in R space. Open
     trades are reported separately and excluded from the win rate (marking
     them to market would flatter the stats with unrealised R).
@@ -611,11 +808,13 @@ def _reject_hist(lines) -> dict:
 def run_backtest(universe=None, fetch=None, tickers=None, limit=None,
                  warmup=None, step=None, capital=None, risk_pct=None,
                  max_hold=None, log=None, data=None, window=None,
-                 span=None) -> dict:
+                 span=None, all_rows=False, universe_file=None,
+                 mcap_mode=None, watchlist_cap=None, use_cache=None,
+                 refresh_cache=False) -> dict:
     """Full strategy pass over the fetched frames -> report dict.
 
     Data path = Service A's (scanner universe -> history_service.fetch_batch
-    on the MCP boundary) â€” same frames, same gates, no second data source.
+    on the MCP boundary) — same frames, same gates, no second data source.
     ``universe``/``fetch`` are injectable so the self-check runs offline with
     zero network; ``log`` collects the rationale lines. ``data`` = a
     pre-fetched payload, which is what lets a multi-year run reuse ONE fetch,
@@ -625,24 +824,30 @@ def run_backtest(universe=None, fetch=None, tickers=None, limit=None,
     no look-ahead and no artificially blind warmup).
     """
     log = log if log is not None else RationaleLog()
-    fetch = fetch or (lambda tks: fetch_batch(tks, period=span or SPAN))
+    _span = span or SPAN
+    if fetch is None:
+        _cache = USE_CACHE if use_cache is None else use_cache
+        if _cache:
+            import bar_cache
+
+            fetch = (lambda tks: bar_cache.fetch_cached(
+                tks, _span, refresh=refresh_cache, printer=_print))
+        else:
+            fetch = (lambda tks: fetch_batch(tks, period=_span))
     if universe is None:
         import scanner_query
 
         universe = scanner_query.query_stage1_universe()
-    rows = list((universe or {}).get("rows") or [])
-    if tickers:
-        want = {t.strip().upper() for t in tickers if t.strip()}
-        rows = [r for r in rows if str(r["ticker"]).upper() in want]
-    elif limit is not None:
-        rows = rows[:limit]
+    rows = universe_rows(universe, tickers=tickers, limit=limit,
+                         all_rows=all_rows, universe_file=universe_file,
+                         printer=_print)
     data = data if data is not None else (fetch([r["ticker"] for r in rows])
                                           or {})
     frames, dropped = dict(data.get("frames") or {}), dict(
         data.get("dropped") or {})
     spy = data.get("spy")
     if spy is None:
-        raise RuntimeError("SPY frame missing â€” the regime gate and Mansfield "
+        raise RuntimeError("SPY frame missing — the regime gate and Mansfield "
                            "RS need a benchmark; aborting instead of scoring "
                            "blind")
     # A long span must really be long: the MCP silently rewrites an unknown
@@ -657,6 +862,12 @@ def run_backtest(universe=None, fetch=None, tickers=None, limit=None,
     sigs, trades = [], []
     trade_rejects: list = []
     per_ticker: dict[str, dict] = {}
+    # Phase 1: every ticker's gate decisions (no trades yet). The replay MUST
+    # wait until the whole cross-section is known, because the live funnel
+    # ranks the DAY's survivors against each other before Service B sees them.
+    fr_by_ticker: dict[str, pd.DataFrame] = {}
+    raw_by_ticker: dict[str, list] = {}
+    counts_by_ticker: dict[str, dict] = {}
     for t in sorted(frames):
         if t == "SPY":
             continue
@@ -676,17 +887,42 @@ def run_backtest(universe=None, fetch=None, tickers=None, limit=None,
             # early bars are the indicators' warmup), never evaluated blind.
             fr, wu = fr.iloc[:i1 + 1], max(i0, need)
         counts: dict[str, int] = {}
+        # "today's" close = the LAST bar of the ticker's FULL history, so a
+        # scaled market cap keeps one constant share count across every window.
+        _close_today = float(frames[t]["close"].iloc[-1])
         found = signals(t, fr, spy, mcap.get(t), wu, step, log,
-                        reject_counts=counts)
-        sigs.extend(found)
+                        reject_counts=counts, mcap_mode=mcap_mode,
+                        close_today=_close_today)
+        fr_by_ticker[t] = fr
+        raw_by_ticker[t] = found
+        counts_by_ticker[t] = counts
+    # Phase 2: the live watchlist (service_a ranks by Mansfield RS, keeps 15).
+    all_sigs = [s for t in sorted(raw_by_ticker) for s in raw_by_ticker[t]]
+    sigs, capped_out = apply_watchlist_cap(all_sigs, watchlist_cap, log,
+                                           trade_rejects)
+    kept_by_ticker: dict[str, list] = {}
+    for s in sigs:
+        kept_by_ticker.setdefault(s["ticker"], []).append(s)
+    # Phase 3: replay only what actually reached the watchlist.
+    for t in sorted(fr_by_ticker):
+        fr = fr_by_ticker[t]
+        found_all, found = raw_by_ticker.get(t, []), kept_by_ticker.get(t, [])
+        counts = counts_by_ticker.get(t, {})
         t_trades = replay(fr, found, max_hold, log, rejects=trade_rejects)
         trades.extend(t_trades)
         # Per-ticker funnel: the audit trail for "why did this one not trade?"
         # lives beside the ticker, so nobody has to grep a 10k-line log.
         closed_t = [x for x in t_trades if not x["open"]]
         rej_t = [r for r in trade_rejects if r["ticker"] == t]
+        why = None if t_trades else _no_trade_reason(counts, rej_t, len(found))
+        if not t_trades and found_all and not found:
+            why = (f"all {len(found_all)} signal(s) displaced by the watchlist "
+                   f"cap ({watchlist_cap if watchlist_cap is not None else WATCHLIST_CAP}"
+                   f"/day - the live funnel ranks by Mansfield RS)")
         per_ticker[t] = {
-            "bars": len(fr), "signals": len(found), "trades": len(t_trades),
+            "bars": len(fr), "signals": len(found_all), "trades": len(t_trades),
+            "signals_in_watchlist": len(found),
+            "capped_out": len(found_all) - len(found),
             "closed": len(closed_t), "open": len(t_trades) - len(closed_t),
             "wins": sum(1 for x in closed_t if x["r"] > 0),
             "avg_r": (sum(x["r"] for x in closed_t) / len(closed_t)
@@ -694,12 +930,22 @@ def run_backtest(universe=None, fetch=None, tickers=None, limit=None,
             "total_r": (sum(x["r"] for x in closed_t) if closed_t else 0.0),
             "gate_rejections": counts,
             "trade_rejections": _hist_by(rej_t),
-            "why_no_trade": (None if t_trades else
-                             _no_trade_reason(counts, rej_t, len(found))),
+            "why_no_trade": why,
         }
     bars = [f.index for f in frames.values() if len(f)]
     start_date = pd.Timestamp(win["start"]) if win else min(
         (ix[0] for ix in bars), default=None)
+    mcap_missing = sorted(t for t, v in mcap.items() if v is None)
+    _cap = WATCHLIST_CAP if watchlist_cap is None else watchlist_cap
+    _cmode = mcap_mode or MCAP_MODE
+    if universe_file:
+        _umode = f"file:{os.path.basename(universe_file)}"
+    elif all_rows:
+        _umode = "screener-all"
+    elif tickers:
+        _umode = "tickers"
+    else:
+        _umode = f"top-{len(rows)}-by-mcap"
     stats = metrics(trades, capital, risk_pct, start_date=start_date)
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -717,7 +963,22 @@ def run_backtest(universe=None, fetch=None, tickers=None, limit=None,
             "max_hold_days": MAX_HOLD if max_hold is None else max_hold,
             "skipped": skipped,
         },
+        "universe": {"mode": _umode, "requested": len(rows),
+                     "evaluated": len(fr_by_ticker)},
+        # signals_raw = everything the gates accepted; signals = what the live
+        # watchlist would have carried after its daily Mansfield-RS ranking.
+        "signals_raw": len(all_sigs),
         "signals": len(sigs),
+        "displaced_by_cap": len(capped_out),
+        "watchlist_cap": _cap,
+        "mcap_unavailable": mcap_missing,
+        "costs": {"commission_pct": COMMISSION_PCT,
+                  "slippage_pct": SLIPPAGE_PCT, "trail_atr": TRAIL_ATR,
+                  "trail_activate_r": TRAIL_ACTIVATE_R,
+                  "stop_atr": STOP_ATR, "target_r": TARGET_R,
+                  "trigger_sessions": TRIGGER_SESSIONS,
+                  "max_coil_pct": MAX_COIL_WIDTH_PCT},
+        "biases": biases(_umode, _cmode, mcap_missing),
         "reject_hist": _reject_hist(log),
         "trades_detail": trades,
         "trades_rejected": trade_rejects,
@@ -728,9 +989,75 @@ def run_backtest(universe=None, fetch=None, tickers=None, limit=None,
     }
 
 
+def biases(universe_mode: str, mcap_mode: str,
+           mcap_missing=None) -> list:
+    """Every known way this simulation can differ from the live pipeline.
+
+    Printed with the report on purpose: a backtest whose caveats live only in a
+    docstring is a backtest nobody can read honestly. Each string says what is
+    approximated AND which knob changes it.
+    """
+    out = []
+    if universe_mode.startswith("top-"):
+        out.append(
+            f"UNIVERSE = {universe_mode}: only the largest market caps are "
+            f"evaluated, which is the least likely place for a fresh Stage-2 "
+            f"breakout. Use --all for the whole screener, or --universe-file "
+            f"for a point-in-time list.")
+    elif universe_mode == "screener-all":
+        out.append(
+            "UNIVERSE = today's screener membership applied to past years "
+            "(survivorship / look-ahead: today's survivors are, by "
+            "construction, still listed today). Supply --universe-file with a "
+            "historical constituent list to remove it.")
+    if mcap_mode == "today":
+        out.append(
+            "MARKET CAP = today's value on every historical bar. Names that "
+            "crashed or grew are mis-ranked against the 1e9 gate. "
+            "--mcap-mode scaled re-prices it with the bar's close "
+            "(constant-shares approximation); --mcap-mode none drops the gate.")
+    elif mcap_mode == "scaled":
+        out.append(
+            "MARKET CAP = today's shares outstanding x the bar's close "
+            "(approximation: buybacks and issuance are invisible to us).")
+    elif mcap_mode == "none":
+        out.append("MARKET CAP gate is DISABLED (--mcap-mode none): microcaps "
+                   "are not excluded the way the live screener excludes them.")
+    if mcap_missing:
+        out.append(
+            f"{len(mcap_missing)} ticker(s) had no market cap at all "
+            f"({', '.join(mcap_missing[:5])}"
+            f"{'...' if len(mcap_missing) > 5 else ''}) - the ONE gate that "
+            f"cannot be evaluated was skipped for them, not failed.")
+    out.append(
+        "INDICATOR MATH: SMA/ADX/+DI/-DI/52w are recomputed here from Yahoo "
+        "split-adjusted daily bars, while the live funnel reads TradingView's "
+        "own columns - the same families, not bit-identical values. Prices are "
+        "split-adjusted and NOT dividend-adjusted.")
+    out.append(
+        "INTRADAY: entries/exits resolve on daily OHLC only (an ambiguous bar "
+        "assumes the stop, the worst case). The live Service B also applies an "
+        "intraday RVOL trigger that a daily bar cannot reproduce.")
+    out.append(
+        "EARNINGS: the exclusion is a no-op here, exactly as live (upstream "
+        "earnings_date is all-null on america).")
+    if not COMMISSION_PCT and not SLIPPAGE_PCT:
+        out.append(
+            "COSTS ARE ZERO: real fills pay commission + slippage, so these "
+            "returns are optimistic. Set --commission / --slippage (0.05% / "
+            "0.10% is a realistic US-retail pair) before drawing conclusions.")
+    if not TRAIL_ATR:
+        out.append(
+            "EXITS: fixed stop and target only (--trail-atr off). The live "
+            "engine's trailing stop keeps part of a run that reverses.")
+    return out
+
+
 def run_windows(windows: list, universe=None, fetch=None, tickers=None,
                 limit=None, warmup=None, step=None, capital=None,
-                risk_pct=None, max_hold=None, span=None) -> list:
+                risk_pct=None, max_hold=None, span=None, all_rows=False,
+                universe_file=None, mcap_mode=None, watchlist_cap=None,
+                use_cache=None, refresh_cache=False) -> list:
     """Run ONE pass per window over ONE shared fetch -> list of reports.
 
     Fetching is the slow part (an MCP round-trip per ticker), so the wide span
@@ -741,25 +1068,40 @@ def run_windows(windows: list, universe=None, fetch=None, tickers=None,
     """
     if not windows:
         return []
-    fetch = fetch or (lambda tks: fetch_batch(tks, period=span or WINDOW_SPAN))
+    _span = span or WINDOW_SPAN
+    if fetch is None:
+        _cache = USE_CACHE if use_cache is None else use_cache
+        if _cache:
+            import bar_cache
+
+            fetch = (lambda tks: bar_cache.fetch_cached(
+                tks, _span, refresh=refresh_cache, printer=_print))
+        else:
+            fetch = (lambda tks: fetch_batch(tks, period=_span))
     if universe is None:
         import scanner_query
 
         universe = scanner_query.query_stage1_universe()
-    rows = list((universe or {}).get("rows") or [])
-    if tickers:
-        want = {t.strip().upper() for t in tickers if t.strip()}
-        rows = [r for r in rows if str(r["ticker"]).upper() in want]
-    elif limit is not None:
-        rows = rows[:limit]
+    rows = universe_rows(universe, tickers=tickers, limit=limit,
+                         all_rows=all_rows, universe_file=universe_file,
+                         printer=_print)
     data = fetch([r["ticker"] for r in rows]) or {}
     spy = data.get("spy")
+    if spy is None:
+        raise RuntimeError("SPY frame missing — the regime gate and Mansfield "
+                           "RS need a benchmark; aborting instead of scoring "
+                           "blind")
+    if (_span_years(_span) or 0) > 2:
+        verify_span(spy, _span)
     out = []
     for win in windows:
         out.append(run_backtest(
             universe={"rows": rows}, fetch=fetch, data=data, window=win,
             warmup=warmup, step=step, capital=capital, risk_pct=risk_pct,
-            max_hold=max_hold, span=span or WINDOW_SPAN, log=RationaleLog()))
+            max_hold=max_hold, span=_span, log=RationaleLog(), limit=limit,
+            all_rows=all_rows, tickers=tickers,
+            universe_file=universe_file, mcap_mode=mcap_mode,
+            watchlist_cap=watchlist_cap, use_cache=use_cache))
     return out
 
 
@@ -800,16 +1142,35 @@ def format_report(report: dict, include_rationale: bool = False) -> str:
              f"{_hold_txt})",
              "-" * 78]
     dropped = report.get("dropped") or {}
+    _u = report.get("universe") or {}
     lines.append(f"universe {report.get('requested')} -> kept "
                  f"{len(report.get('tickers') or [])} tickers "
                  f"({len(dropped)} dropped)")
+    if _u:
+        lines.append(f"  selection: {_u.get('mode')}  "
+                     f"(evaluated {_u.get('evaluated')} with bars)")
     for t, why in list(dropped.items())[:5]:
         lines.append(f"  drop {t}: {why}")
+    _c = report.get("costs") or {}
+    if _c:
+        lines.append(
+            f"  costs: commission {_c.get('commission_pct', 0) * 100:.3f}%  "
+            f"slippage {_c.get('slippage_pct', 0) * 100:.3f}%  |  "
+            f"stop {_c.get('stop_atr', 0):g}xATR  "
+            f"target {_c.get('target_r', 0):g}R  "
+            f"trail {_c.get('trail_atr', 0):g}xATR "
+            f"@{_c.get('trail_activate_r', 0):g}R  |  "
+            f"coil cap {_c.get('max_coil_pct', 0):g}%  "
+            f"trigger {_c.get('trigger_sessions', 1)} session(s)")
     n_closed, n_open = report.get("closed", 0), report.get("open", 0)
-    lines.append(f"signals {report.get('signals', 0)} -> trades {n_closed} "
-                 f"closed + {n_open} open")
+    _cap = report.get("watchlist_cap")
+    lines.append(f"signals {report.get('signals_raw', report.get('signals', 0))} "
+                 f"accepted -> {report.get('signals', 0)} in the watchlist "
+                 f"({report.get('displaced_by_cap', 0)} displaced by the "
+                 f"{_cap if _cap else 'no'} per-day cap)")
+    lines.append(f"  -> trades {n_closed} closed + {n_open} open")
     if not n_closed:
-        lines.append("no closed trades â€” nothing to score (no edge claim made)")
+        lines.append("no closed trades — nothing to score (no edge claim made)")
     else:
         lines.append(f"win rate {report['win_rate']:.1%} "
                      f"({report['wins']}W / {report['losses']}L / "
@@ -898,8 +1259,15 @@ def format_report(report: dict, include_rationale: bool = False) -> str:
         lines.append("-" * 78)
         lines.append("rationale log (every gate decision, oldest first)")
         lines.extend(report.get("rationale") or [])
+    _b = report.get("biases") or []
+    if _b:
+        lines.append("-" * 78)
+        lines.append("KNOWN LIMITATIONS OF THIS SIMULATION (read before "
+                     "trusting any number above)")
+        for _line in _b:
+            lines.append(f"  * {_line}")
     lines.append("=" * 78)
-    lines.append("Informational only â€” not financial advice.")
+    lines.append("Informational only — not financial advice.")
     return "\n".join(lines)
 if __name__ == "__main__":
     import sys
@@ -912,6 +1280,18 @@ if __name__ == "__main__":
         logging.basicConfig(level=logging.INFO,
                             format="%(levelname)s %(name)s: %(message)s")
         _argv = sys.argv[1:]
+        QUIET = "--quiet" in _argv
+        # Fidelity knobs that live in module globals (the report reads them back
+        # into its costs/biases blocks). Defaults are REALISTIC for a live run:
+        # a zero-cost backtest overstates every winner.
+        COMMISSION_PCT = _arg(_argv, "--commission", float, 0.0005)
+        SLIPPAGE_PCT = _arg(_argv, "--slippage", float, 0.001)
+        TRAIL_ATR = _arg(_argv, "--trail-atr", float, 0.0)
+        TRAIL_ACTIVATE_R = _arg(_argv, "--trail-activate-r", float, 1.0)
+        _mmode = str(_arg(_argv, "--mcap-mode", str, MCAP_MODE)).lower()
+        if _mmode not in MCAP_MODES:
+            raise SystemExit(f"--mcap-mode must be one of {MCAP_MODES}, "
+                             f"got {_mmode!r}")
         _tk = _arg(_argv, "--tickers")
         _wins = parse_windows(
             year=_arg(_argv, "--year"),
@@ -927,7 +1307,17 @@ if __name__ == "__main__":
             capital=_arg(_argv, "--capital", float, CAPITAL),
             risk_pct=_arg(_argv, "--risk", float, RISK_PCT),
             max_hold=_arg(_argv, "--max-hold", int, MAX_HOLD),
-            span=_span)
+            span=_span,
+            all_rows="--all" in _argv,
+            universe_file=_arg(_argv, "--universe-file"),
+            mcap_mode=_mmode,
+            watchlist_cap=_arg(_argv, "--watchlist-cap", int, WATCHLIST_CAP),
+            use_cache=not ("--no-cache" in _argv),
+            refresh_cache="--refresh-cache" in _argv)
+        _print(f"[backtest] universe={_common['universe_file'] or ('ALL screener rows' if _common['all_rows'] else str(_common['limit']) + ' by market cap')}"
+               f"  mcap-mode={_mmode}  watchlist-cap={_common['watchlist_cap']}"
+               f"  costs={COMMISSION_PCT * 100:.3f}%/{SLIPPAGE_PCT * 100:.3f}%"
+               f"  trail-atr={TRAIL_ATR:g}")
         if _wins:                          # year windows: ONE fetch, N passes
             _reps = run_windows(_wins, **_common)
             for _r in _reps:
@@ -1433,4 +1823,144 @@ if __name__ == "__main__":
         TRIGGER_SESSIONS = _trig_default
         MAX_COIL_WIDTH_PCT = _cap_default
 
+# ------------------------------------- pipeline fidelity (Task 20.8)
+    # Universe selection: the live funnel consumes EVERY screener row; --limit
+    # is only a convenience that must never silently become the default.
+    _u3 = {"rows": [{"ticker": t, "market_cap": float(9 - i)}
+                    for i, t in enumerate("ABCDE")]}
+    assert [r["ticker"] for r in universe_rows(_u3, limit=2)] == ["A", "B"]
+    assert [r["ticker"] for r in universe_rows(_u3, limit=2, all_rows=True)] \
+        == list("ABCDE"), "all_rows must ignore --limit"
+    assert [r["ticker"] for r in universe_rows(_u3, tickers=["c", "e"])] == \
+        ["C", "E"], "tickers are case-insensitive and keep screener rows"
+    assert [r["ticker"] for r in universe_rows(_u3)] == list("ABCDE")
+    import tempfile
+    _uf = os.path.join(tempfile.mkdtemp(), "pit.txt")
+    with open(_uf, "w", encoding="utf-8") as _fh:
+        _fh.write("# point-in-time list\nA\nccc,extra\nA\n")
+    _ufr = universe_rows(_u3, universe_file=_uf)
+    assert [r["ticker"] for r in _ufr] == ["A", "CCC"], _ufr
+    assert _ufr[0]["market_cap"] == 9.0, "screener row kept when it exists"
+    assert _ufr[1]["market_cap"] is None, "unknown ticker -> no market cap"
+
+    # scaled market cap: today's mcap re-priced to the bar's close
+    assert scaled_mcap(1e9, 100.0, 50.0) == 5e8
+    assert scaled_mcap(1e9, 100.0, 200.0) == 2e9
+    assert scaled_mcap(None, 100.0, 50.0) is None
+    assert scaled_mcap(1e9, 0, 50.0) is None      # never divide by zero
+
+    # mcap modes, straight off build_row: the ONE gate we cannot evaluate must
+    # be SKIPPED (sentinel) for a name with no market cap, never fail-closed -
+    # otherwise a --universe-file ticker would silently never trade at all.
+    assert build_row(_GOOD, _I0, "AAA", None, "none")["market_cap"] == \
+        MCAP_OFF_SENTINEL
+    assert build_row(_GOOD, _I0, "AAA", None, "today")["market_cap"] == \
+        MCAP_OFF_SENTINEL
+    _close_i0 = float(_GOOD["close"].iloc[_I0])
+    _sc = build_row(_GOOD, _I0, "AAA", 1e9, "scaled", close_today=_close_i0)
+    assert abs(_sc["market_cap"] - 1e9) < 1e-6, _sc["market_cap"]
+    _sc_mid = build_row(_GOOD, _I0, "AAA", 1e9, "scaled",
+                        close_today=float(_GOOD["close"].iloc[-1]))
+    assert _sc_mid["market_cap"] < 1e9, _sc_mid["market_cap"]  # earlier bar
+    _sc2 = build_row(_GOOD, _I0, "AAA", 1e9, "scaled", close_today=1e9)
+    assert _sc2["market_cap"] < 1e9, _sc2["market_cap"]
+    assert build_row(_GOOD, _I0, "AAA", 7e9, "today")["market_cap"] == 7e9
+
+    # _net_r: zero costs == the historical arithmetic, bit for bit
+    assert _net_r(100.0, 97.0, 3.0, -1.0) == -1.0
+    assert _net_r(100.0, 107.5, 3.0, TARGET_R) == TARGET_R
+    assert _net_r(100.0, 106.0, 3.0) == 2.0
+    _cc, _sl = COMMISSION_PCT, SLIPPAGE_PCT
+    try:
+        COMMISSION_PCT, SLIPPAGE_PCT = 0.001, 0.002
+        assert _net_r(100.0, 107.5, 3.0, TARGET_R) < TARGET_R   # costs bite
+        assert _net_r(100.0, 97.0, 3.0, -1.0) < -1.0            # ... both ways
+    finally:
+        COMMISSION_PCT, SLIPPAGE_PCT = _cc, _sl
+
+    # the DAILY WATCHLIST CAP: service_a ranks by Mansfield RS and keeps 15
+    _mk = lambda tk, rs, day: {"ticker": tk, "signal_idx": 0,
+                               "signal_date": pd.Timestamp(day),
+                               "level": 100.0, "atr14": 2.0, "rs": rs,
+                               "adr_pct": 4.0}
+    _many = [_mk("A", 30.0, "2024-06-03"), _mk("B", 10.0, "2024-06-03"),
+             _mk("C", 20.0, "2024-06-03"), _mk("D", 50.0, "2024-06-04")]
+    _kept, _disp = apply_watchlist_cap(_many, 2, RationaleLog(), [])
+    assert [s["ticker"] for s in _kept] == ["A", "C", "D"], _kept
+    assert [s["ticker"] for s in _disp] == ["B"], _disp
+    # ------------------------------------------- trailing stop + costs
+    _sig_tr = {"ticker": "T", "signal_idx": 0,
+               "signal_date": pd.Timestamp("2024-06-03"), "level": 100.0,
+               "atr14": 2.0, "rs": 10.0, "adr_pct": 4.0}
+    _bars_tr = _frame([(99.0, 100.5, 98.5, 100.0),      # signal bar
+                       (99.0, 101.0, 98.0, 100.5),      # entry (high > 100)
+                       (102.0, 110.0, 104.0, 109.0),    # runs up, no target
+                       (109.0, 111.0, 106.0, 108.0)])   # falls back
+    _tr_d, _tcap_d, _tgt_d = TRAIL_ATR, TRAIL_ACTIVATE_R, TARGET_R
+    try:
+        TARGET_R = 10.0                     # keep the target out of the way
+        _t = replay(_bars_tr, [dict(_sig_tr)], 0, RationaleLog())[0]
+        assert _t["trail_used"] is False, _t
+        assert _t["open"] is True, _t       # fixed stop/target never triggered
+        assert _t["mfe_r"] is not None and _t["mfe_r"] > 3.0, _t
+        TRAIL_ATR, TRAIL_ACTIVATE_R = 1.5, 1.0
+        _t2 = replay(_bars_tr, [dict(_sig_tr)], 0, RationaleLog())[0]
+        assert _t2["trail_used"] is True, _t2
+        assert _t2["exit_reason"] == "trailing stop", _t2
+        assert _t2["stop_initial"] == 97.0, _t2
+        assert _t2["stop"] == 107.0, _t2     # 110 - 1.5*ATR(2)
+        assert _t2["exit"] == 107.0 and _t2["open"] is False, _t2
+        assert abs(_t2["r"] - 7.0 / 3.0) < 1e-9, _t2["r"]
+        assert _t2["sessions_held"] == 2, _t2   # entry bar 1 -> exit bar 3
+        assert _t2["mfe_r"] > 3.6, _t2          # ran to 110 (3.67R) first
+    finally:
+        TRAIL_ATR, TRAIL_ACTIVATE_R, TARGET_R = _tr_d, _tcap_d, _tgt_d
+
+    _bars_win = _frame([(99.0, 100.5, 98.5, 100.0), (99.0, 101.0, 98.0, 100.5),
+                        (102.0, 108.0, 101.0, 107.0)])
+    _t3 = replay(_bars_win, [dict(_sig_tr)], 0, RationaleLog())[0]
+    assert _t3["r"] == 2.5 and _t3["exit_reason"] == "target", _t3
+    _cc2, _sl2 = COMMISSION_PCT, SLIPPAGE_PCT
+    try:
+        COMMISSION_PCT, SLIPPAGE_PCT = 0.001, 0.002
+        _t4 = replay(_bars_win, [dict(_sig_tr)], 0, RationaleLog())[0]
+        assert _t4["r"] < 2.5, _t4                  # a winner keeps less
+        assert abs(_t4["entry_fill"] - 100.2) < 1e-9, _t4   # 100 * (1+0.002)
+        assert _t4["target"] == 107.5, _t4   # levels stay off the LEVEL, not
+        assert _t4["stop"] == 97.0, _t4      # the slipped fill (as live)
+        _bars_stop = _frame([(99.0, 100.5, 98.5, 100.0),
+                             (99.0, 101.0, 98.0, 100.5),
+                             (99.0, 100.0, 95.0, 96.0)])
+        _t5 = replay(_bars_stop, [dict(_sig_tr)], 0, RationaleLog())[0]
+        assert _t5["r"] < -1.0, _t5                 # ... and a loser loses more
+    finally:
+        COMMISSION_PCT, SLIPPAGE_PCT = _cc2, _sl2
+
+    # the report carries the provenance + the caveats (never docstring-only)
+    _txt_fid = format_report(_rep_w)
+    for _needle in ("selection:", "costs:", "in the watchlist",
+                    "KNOWN LIMITATIONS OF THIS SIMULATION"):
+        assert _needle in _txt_fid, (_needle, _txt_fid[:600])
+    assert _rep_w["universe"]["mode"] == "top-1-by-mcap", _rep_w["universe"]
+    assert _rep_w["costs"]["target_r"] == TARGET_R, _rep_w["costs"]
+    assert _rep_w["watchlist_cap"] == WATCHLIST_CAP, _rep_w["watchlist_cap"]
+    assert _rep_w["signals_raw"] >= _rep_w["signals"], _rep_w
+    _b1 = biases("top-20-by-mcap", "today")
+    assert any("UNIVERSE = top-20" in x for x in _b1), _b1
+    assert any("today's value on every historical bar" in x for x in _b1), _b1
+    assert any("COSTS ARE ZERO" in x for x in _b1), _b1
+    assert any("EARNINGS" in x for x in _b1), _b1
+    _b2 = biases("screener-all", "scaled", ["ZZZ"])
+    assert any("survivorship" in x for x in _b2), _b2
+    assert any("shares outstanding" in x for x in _b2), _b2
+    assert any("ZZZ" in x for x in _b2), _b2
+
+
+    assert _kept[0]["rank"] == 1 and _disp[0]["rank"] == 3
+    assert _disp[0]["day_signals"] == 3
+    _k0, _d0 = apply_watchlist_cap(_many, 0, RationaleLog(), [])
+    assert len(_k0) == 4 and not _d0, "cap 0 = off, everything trades"
+    _krej = []
+    apply_watchlist_cap(_many, 1, RationaleLog(), _krej)
+    assert _krej and _krej[0]["reason"].startswith("watchlist cap"), _krej
     print("backtest.py self-test: ALL CHECKS PASSED")
