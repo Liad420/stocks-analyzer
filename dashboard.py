@@ -33,13 +33,22 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from contracts import benchmark_returns   # ONE rebasing rule: chart == CLI text
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPORT_GLOB = os.environ.get("DASH_REPORT_GLOB", "backtest_report*.json")
 TRADES_DB = os.environ.get("DASH_TRADES_DB", os.path.join(HERE, "trades.db"))
 PRESETS_PATH = os.path.join(HERE, "dashboard_presets.json")
 SETTINGS_PATH = os.path.join(HERE, "dashboard_settings.json")
 RUN_TIMEOUT = int(os.environ.get("DASH_RUN_TIMEOUT", "2400"))
-BACKTEST_PY = os.path.join(HERE, "backtest.py")
+# The engine this screen drives. The SSOT harness (backtest_harness.py) reuses
+# the LIVE strategy core - strategy_core + contracts - and reports in this very
+# screen's shape; the legacy script stays selectable for one release so any
+# number can be compared side by side before it is retired.
+ENGINES = {"harness (SSOT)": "backtest_harness.py",
+           "legacy backtest.py": "backtest.py"}
+ENGINE_DEFAULT = "harness (SSOT)"
+BACKTEST_PY = os.path.join(HERE, ENGINES[ENGINE_DEFAULT])
 
 # env knobs the backtest module already reads (UI field -> env var)
 KNOB_ENV = {
@@ -53,6 +62,12 @@ KNOB_ENV = {
     "trigger_sessions": "BACKTEST_TRIGGER_SESSIONS",
     "stop_atr": "BACKTEST_STOP_ATR",
     "target_r": "BACKTEST_TARGET_R",
+    "commission_pct": "BACKTEST_COMMISSION_PCT",
+    "slippage_pct": "BACKTEST_SLIPPAGE_PCT",
+    "trail_atr": "BACKTEST_TRAIL_ATR",
+    "trail_activate_r": "BACKTEST_TRAIL_ACTIVATE_R",
+    "watchlist_cap": "BACKTEST_WATCHLIST_CAP",
+    "mcap_mode": "BACKTEST_MCAP_MODE",
 }
 
 DEFAULT_CFG = {
@@ -60,10 +75,23 @@ DEFAULT_CFG = {
     "capital": 100000.0, "risk_pct": 0.01, "max_hold": 60,
     "tickers": "", "years": "2023,2024", "year": "",
     "date_from": "", "date_to": "",
+    "engine": ENGINE_DEFAULT,
+    # comparison lines for the equity chart: any symbol the history feed knows
+    # (ETF proxies by default; ^GSPC/^IXIC/^RUT/GLD/BTC-USD all work too).
+    "bench": "SPY,QQQ,IWM",
     "min_price": 15.0, "min_vol": 1000000.0, "min_mcap": 1e9,
     "adx_min": 20.0, "adr_min": 3.0, "mansfield_window": 252,
     "max_coil_pct": 0.0, "trigger_sessions": 1,
     "stop_atr": 1.5, "target_r": 2.5,
+    # pipeline fidelity (Task 20.8): mirror service_a daily watchlist,
+    # pay real costs, trail the stop - the live engine does all three.
+    "universe_mode": "top-n",      # top-n | all | file
+    "universe_file": "",
+    "mcap_mode": "today",          # today | scaled | none
+    "watchlist_cap": 15,
+    "commission_pct": 0.0005, "slippage_pct": 0.001,
+    "trail_atr": 0.0, "trail_activate_r": 1.0,
+    "use_cache": True, "refresh_cache": False,
     "show_rationale": False, "compact": True, "max_rows": 200,
 }
 
@@ -201,13 +229,21 @@ def env_knobs(cfg):
     return out
 
 
+def engine_path(cfg=None):
+    """The script this screen shells out to (harness by default)."""
+    name = str((cfg or {}).get("engine") or "").strip()
+    return os.path.join(HERE, ENGINES.get(name) or ENGINES[ENGINE_DEFAULT])
+
+
 def build_command(cfg, out_path):
     """The exact CLI this screen would run - shown to the user verbatim."""
-    cmd = [sys.executable, BACKTEST_PY, "--live", "--json", out_path,
+    cmd = [sys.executable, engine_path(cfg), "--live", "--json", out_path,
            "--quiet", "--limit", str(cfg["limit"]), "--span", cfg["span"],
            "--warmup", str(cfg["warmup"]), "--step", str(cfg["step"]),
            "--capital", str(cfg["capital"]), "--risk", str(cfg["risk_pct"]),
            "--max-hold", str(cfg["max_hold"])]
+    if str(cfg.get("bench") or "").strip():
+        cmd += ["--bench", str(cfg["bench"]).strip()]
     if str(cfg.get("tickers") or "").strip():
         cmd += ["--tickers", cfg["tickers"].strip()]
     if str(cfg.get("years") or "").strip():
@@ -217,6 +253,22 @@ def build_command(cfg, out_path):
     elif str(cfg.get("date_from") or "").strip():
         cmd += ["--from", cfg["date_from"].strip(),
                 "--to", str(cfg.get("date_to") or "").strip()]
+    if cfg.get("universe_mode") == "all":
+        cmd += ["--all"]
+    elif (cfg.get("universe_mode") == "file"
+          and str(cfg.get("universe_file") or "").strip()):
+        cmd += ["--universe-file", cfg["universe_file"].strip()]
+    cmd += ["--mcap-mode", str(cfg.get("mcap_mode") or "today"),
+            "--watchlist-cap", str(int(cfg.get("watchlist_cap") or 0)),
+            "--commission", str(cfg.get("commission_pct") or 0.0),
+            "--slippage", str(cfg.get("slippage_pct") or 0.0)]
+    if float(cfg.get("trail_atr") or 0):
+        cmd += ["--trail-atr", str(cfg["trail_atr"]),
+                "--trail-activate-r", str(cfg.get("trail_activate_r", 1.0))]
+    if not cfg.get("use_cache", True):
+        cmd += ["--no-cache"]
+    if cfg.get("refresh_cache"):
+        cmd += ["--refresh-cache"]
     return cmd
 
 
@@ -242,8 +294,12 @@ def _fmt_r(x):
 
 
 def render_metrics(rep):
+    n_raw = rep.get("signals_raw", rep.get("signals", 0))
+    n_wl = rep.get("signals", 0)
     c1, c2, c3, c4, c5, c6 = st.columns(6)
-    c1.metric("signals", rep.get("signals", 0))
+    c1.metric("signals accepted", n_raw,
+              (f"{n_wl} in watchlist"
+               if n_raw != n_wl else None))
     c2.metric("trades", f"{rep.get('closed', 0)} closed",
               f"{rep.get('open', 0)} open")
     c3.metric("win rate", _fmt_pct(rep.get("win_rate")))
@@ -251,6 +307,19 @@ def render_metrics(rep):
     c5.metric("total R", _fmt_r(rep.get("total_r")))
     c6.metric("max drawdown",
               _fmt_pct(((rep.get("max_drawdown_pct") or 0) / 100.0)))
+    capped = rep.get("displaced_by_cap") or 0
+    if capped:
+        st.caption(f"{capped} signal(s) never reached the watchlist: the live "
+                   f"funnel keeps only the top "
+                   f"{rep.get('watchlist_cap')} per day by Mansfield RS, and "
+                   f"this run mirrors that.")
+    eq = rep.get("final_equity")
+    if eq is not None and rep.get("initial_equity") is not None \
+            and rep.get("initial_equity"):
+        pct = (eq / rep["initial_equity"] - 1.0) * 100.0
+        st.caption(f"equity {rep['initial_equity']:,.0f} -> {eq:,.0f} "
+                   f"({pct:+.2f}%) at {rep.get('risk_pct', 0) * 100:.1f}% risk "
+                   f"per trade, costs included as configured.")
 
 
 def equity_chart(rep):
@@ -263,6 +332,72 @@ def equity_chart(rep):
     fig.update_layout(height=300, margin=dict(l=10, r=10, t=34, b=10),
                       title="equity curve (R-multiple model, risk %/trade)")
     return fig
+
+
+def bench_chart(rep, cfg, key="bench", symbols=None):
+    """Bot equity vs every benchmark, ALL in % change from the window's first
+    close - the "is this pipeline beating the index?" picture.
+
+    The rebasing rule is contracts.benchmark_returns' own (first bar at/after
+    the window start = 0%), so the lines, the caption and the CLI text can
+    never disagree. Every symbol the run asked for gets a line; a symbol that
+    failed is named in the caption instead of quietly vanishing.
+    """
+    curve = rep.get("equity_curve") or []
+    bench = rep.get("benchmarks") or {}
+    have = rep.get("benchmark_symbols") or sorted(bench)
+    picks = [s for s in (have if symbols is None else symbols) if s in bench]
+    if len(curve) < 2 or not picks:
+        return None
+    start = str((rep.get("window") or {}).get("start") or "")[:10] or None
+    base = rep.get("initial_equity") or 0.0
+    fig = go.Figure()
+    if base:
+        fig.add_trace(go.Scatter(
+            x=[p.get("date") for p in curve],
+            y=[(p.get("equity", 0.0) / base - 1.0) * 100.0 for p in curve],
+            mode="lines", name="bot", line=dict(width=2.8, color="#00b894")))
+    for sym in picks:
+        rows = [r for r in (bench.get(sym) or [])
+                if r.get("close") and (start is None
+                                       or str(r.get("date"))[:10] >= start)]
+        if len(rows) < 2:
+            continue
+        first = float(rows[0]["close"]) or 1.0
+        fig.add_trace(go.Scatter(
+            x=[r["date"] for r in rows],
+            y=[(float(r["close"]) / first - 1.0) * 100.0 for r in rows],
+            mode="lines", name=sym, line=dict(width=1.7)))
+    if not fig.data:
+        return None
+    fig.update_layout(
+        height=360, margin=dict(l=10, r=10, t=34, b=10),
+        title="vs benchmarks (% change from the window's first close)",
+        hovermode="x unified", dragmode="pan",
+        legend=dict(orientation="h", y=1.02, x=0, bgcolor="rgba(0,0,0,0)"),
+        plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+        yaxis_ticksuffix="%")
+    fig.update_xaxes(showgrid=True, gridcolor="rgba(128,128,128,0.18)",
+                     rangeslider_visible=False)
+    fig.update_yaxes(showgrid=True, gridcolor="rgba(128,128,128,0.18)",
+                     zeroline=True, zerolinewidth=1.2,
+                     zerolinecolor="rgba(150,150,150,0.7)")
+    return fig
+
+
+def bench_caption(rep):
+    """`bot +4.5%  |  SPY +12.3%  QQQ +18.0%` - the same rule, in words."""
+    rets = benchmark_returns(rep)
+    if not rets:
+        return None
+    bot = rep.get("total_return_pct")
+    head = _fmt_pct((bot or 0) / 100.0)
+    got = [v for v in rets.values() if v is not None]
+    if bot is not None and got:
+        head += f"  (best benchmark {_fmt_pct(max(got) / 100.0)})"
+    bits = [f"{sym} {_fmt_pct(v / 100.0)}" if v is not None else f"{sym} n/a"
+            for sym, v in sorted(rets.items(), key=lambda kv: -(kv[1] or 0))]
+    return "bot " + head + "  |  " + "  ".join(bits)
 
 
 def _bar(df, x, y, title, height=300):
@@ -292,6 +427,28 @@ def render_window(rep, cfg, key="w"):
     fig = equity_chart(rep)
     if fig:
         st.plotly_chart(fig, key=f"eq_{key}")
+
+    # --- is the pipeline beating the index? one % axis, one rebasing rule ---
+    have = rep.get("benchmark_symbols") or sorted(rep.get("benchmarks") or {})
+    picks = have
+    if len(have) > 1:
+        picks = st.multiselect("benchmarks on the chart", have, default=have,
+                               key=f"bench_pick_{key}")
+    bfig = bench_chart(rep, cfg, key, picks)
+    if bfig:
+        st.plotly_chart(bfig, key=f"bench_{key}")
+        cap = bench_caption(rep)
+        if cap:
+            st.caption(cap)
+    missing = rep.get("benchmark_errors") or {}
+    if missing:
+        st.warning("benchmark(s) unavailable: " + "; ".join(
+            f"{s}: {why}" for s, why in sorted(missing.items())))
+    elif not have and str(cfg.get("bench") or "").strip() not in ("", "none"):
+        st.caption(f"this report carries no benchmark line - it was written "
+                   f"before the comparison chart existed, or with `--bench "
+                   f"none`. Re-run with `--bench {cfg.get('bench')}` to "
+                   f"compare the bot against the index.")
 
     n_rej = len(rep.get("trades_rejected") or [])
     st.subheader(f"TRADES TAKEN ({rep.get('closed', 0)} closed + "
@@ -422,6 +579,12 @@ def view_manager(cfg):
                "anything here is reproducible in a terminal.")
     spans = ["2y", "5y", "10y", "20y", "30y"]
     with st.form("run_form"):
+        engine = st.selectbox(
+            "engine", list(ENGINES),
+            index=list(ENGINES).index(cfg.get("engine") or ENGINE_DEFAULT),
+            help="harness = the SSOT engine (strategy_core + contracts + the "
+                 "live gates); legacy = the original script, kept selectable "
+                 "for one release so any number can be compared directly")
         c1, c2, c3 = st.columns(3)
         with c1:
             st.markdown("**universe / window**")
@@ -436,6 +599,13 @@ def view_manager(cfg):
             year_sp = st.text_input("single year", cfg["year"])
             span = st.selectbox("span (history fetched once)", spans,
                                 index=spans.index(cfg["span"]))
+            bench = st.text_input(
+                "benchmarks (any symbols, comma separated)",
+                cfg.get("bench", "SPY,QQQ,IWM"),
+                help="comparison lines on the % chart - SPY,QQQ,IWM or indices "
+                     "^GSPC,^IXIC,^RUT, or GLD/BTC-USD ...; 'none' turns them "
+                     "off. A symbol the feed cannot answer is reported, never "
+                     "silently dropped.")
             date_from = st.text_input("from (YYYY-MM-DD)", cfg["date_from"])
             date_to = st.text_input("to (YYYY-MM-DD)", cfg["date_to"])
         with c2:
@@ -474,11 +644,56 @@ def view_manager(cfg):
             warmup = st.slider("warmup bars", 60, 500, int(cfg["warmup"]))
             step = st.slider("signal stride (1 = every bar)", 1, 10,
                              int(cfg["step"]))
+        st.markdown("**pipeline fidelity** (match the live funnel / real fills)")
+        f1, f2, f3, f4 = st.columns(4)
+        _umodes = ["top-n", "all", "file"]
+        with f1:
+            universe_mode = st.radio(
+                "universe", _umodes,
+                index=_umodes.index(cfg.get("universe_mode", "top-n")),
+                help="all = every screener row (what the live funnel sees); "
+                     "file = your own list, e.g. historical index members")
+            universe_file = st.text_input("universe file",
+                                          cfg.get("universe_file", ""),
+                                          help="one ticker per line; only used with file")
+        with f2:
+            _mmodes = ["today", "scaled", "none"]
+            mcap_mode = st.selectbox(
+                "market cap history", _mmodes,
+                index=_mmodes.index(cfg.get("mcap_mode", "today")),
+                help="today = scanner value on every bar; scaled = re-priced "
+                     "by close (constant shares); none = drop the gate")
+            watchlist_cap = st.number_input(
+                "daily watchlist cap (0 = off)", 0, 500,
+                int(cfg.get("watchlist_cap", 15)), 1,
+                help="service_a keeps the top 15 by Mansfield RS per day; "
+                     "0 = trade every survivor (over-counts)")
+        with f3:
+            commission_pct = st.number_input(
+                "commission % per side",
+                value=float(cfg.get("commission_pct", 0.0005)) * 100.0,
+                step=0.01, format="%.3f")
+            slippage_pct = st.number_input(
+                "slippage % per side",
+                value=float(cfg.get("slippage_pct", 0.001)) * 100.0,
+                step=0.01, format="%.3f")
+        with f4:
+            trail_atr = st.number_input("trailing stop x ATR (0 = off)",
+                                        value=float(cfg.get("trail_atr", 0.0)),
+                                        step=0.1)
+            trail_activate_r = st.number_input(
+                "trail activates at R",
+                value=float(cfg.get("trail_activate_r", 1.0)), step=0.1)
+            use_cache = st.checkbox("use bar cache",
+                                    bool(cfg.get("use_cache", True)))
+            refresh_cache = st.checkbox("force refetch",
+                                        bool(cfg.get("refresh_cache", False)))
         out_name = st.text_input("write report to",
                                  f"backtest_report_{time.strftime('%Y%m%d_%H%M%S')}.json")
         submitted = st.form_submit_button("Run backtest", type="primary")
     newcfg = dict(cfg)
     newcfg.update({
+        "engine": engine, "bench": bench,
         "limit": limit, "tickers": tickers, "years": years, "year": year_sp,
         "span": span, "date_from": date_from, "date_to": date_to,
         "adx_min": adx_min, "adr_min": adr_min, "min_price": min_price,
@@ -487,6 +702,13 @@ def view_manager(cfg):
         "trigger_sessions": trigger_sessions, "stop_atr": stop_atr,
         "target_r": target_r, "risk_pct": risk_pct, "max_hold": max_hold,
         "warmup": warmup, "step": step,
+        "universe_mode": universe_mode, "universe_file": universe_file,
+        "mcap_mode": mcap_mode, "watchlist_cap": int(watchlist_cap),
+        "commission_pct": float(commission_pct) / 100.0,
+        "slippage_pct": float(slippage_pct) / 100.0,
+        "trail_atr": float(trail_atr),
+        "trail_activate_r": float(trail_activate_r),
+        "use_cache": bool(use_cache), "refresh_cache": bool(refresh_cache),
     })
     out_path = out_name if os.path.isabs(out_name) else os.path.join(HERE, out_name)
     st.caption("command:")
@@ -555,7 +777,7 @@ def view_manager(cfg):
         compact = st.checkbox("compact tables", bool(cfg["compact"]))
         max_rows = st.number_input("max rows per table (0 = all)", 0, 5000,
                                    int(cfg["max_rows"]), 50)
-        views = ["Backtest", "Live trades", "Manager"]
+        views = ["Backtest", "Provenance", "Compare", "Live trades", "Manager"]
         default_view = st.selectbox("default view on open", views,
                                     index=views.index(cfg.get("default_view",
                                                               "Backtest")))
@@ -596,6 +818,141 @@ def view_manager(cfg):
             st.rerun()
 
 
+def bar_cache_stats():
+    """bars_cache.db coverage (read-only) - the provenance view's proof."""
+    try:
+        import bar_cache
+
+        return bar_cache.stats()
+    except Exception as exc:                     # missing module/file, etc.
+        return {"exists": False, "rows": 0, "tickers": 0, "size_mb": 0.0,
+                "error": f"{type(exc).__name__}: {exc}", "path": "-"}
+
+
+def view_provenance(cfg):
+    """Where every number comes from - and every known way it can be wrong."""
+    st.subheader("Where these numbers come from")
+    st.markdown(
+        "1. **Universe** - `scanner_query.query_stage1_universe()` runs ONE "
+        "server-side TradingView screener query over the whole US market "
+        "(price >= $15, market cap >= $1B, avg volume >= 1M) - the same call "
+        "the live funnel makes.\n"
+        "2. **Bars** - `history_service` -> the local `tradingview-mcp` server "
+        "-> Yahoo chart `interval=1d`. Split-adjusted, dividends **not** "
+        "adjusted. `bar_cache.py` stores those exact bars, so a re-run fetches "
+        "nothing new.\n"
+        "3. **Gates** - `stage1_filter.filter_row` and "
+        "`stage2_precision.stage2_evaluate` are *called*, not re-implemented: "
+        "the same code the live funnel runs, per historical bar.\n"
+        "4. **Trades** - `replay()` applies the live rules: next-session "
+        "breakout through the coil top, gap-open = skip, stop 1.5xATR, target "
+        "2.5R, one position per ticker, optional trailing stop.")
+    stats = bar_cache_stats()
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("cached bars", f"{stats.get('rows') or 0:,}")
+    c2.metric("cached tickers", stats.get("tickers") or 0)
+    c3.metric("cache size", f"{stats.get('size_mb') or 0} MB")
+    c4.metric("history covered", f"{stats.get('oldest') or '-'} -> "
+                                 f"{stats.get('newest') or '-'}")
+    if not stats.get("exists"):
+        st.info("No bars_cache.db yet - the first live run creates it. "
+                "Without it every run re-fetches every ticker through the MCP.")
+    else:
+        st.caption(f"`{stats.get('path')}`  (per-span TTL "
+                   f"{os.environ.get('BAR_CACHE_TTL_DAYS', '3')} days; "
+                   f"`python bar_cache.py --stats` for the raw numbers)")
+    reports = list_reports()
+    if not reports:
+        st.warning("no report on disk yet - run one from the Manager screen")
+        return
+    labels = [os.path.basename(p) for p, _, _ in reports]
+    pick = st.selectbox("report", labels, key="prov_pick")
+    payload = reports[labels.index(pick)][2] or {}
+    for rep in report_windows(payload):
+        rep = rep if isinstance(rep, dict) else {}
+        st.markdown(f"**window {rep.get('window', {}).get('label') or pick}**")
+        if rep.get("universe"):
+            st.json(rep["universe"])
+        if rep.get("costs"):
+            st.json(rep["costs"])
+        biases = rep.get("biases") or []
+        if biases:
+            st.markdown("**known limitations of this simulation**")
+            for line in biases:
+                st.warning(line)
+        else:
+            st.caption("this report predates the bias block (Task 20.8) - "
+                       "re-run it to see the caveats with the numbers")
+    st.caption("Informational only - not financial advice.")
+
+
+def compare_frame(reports):
+    """One row per report/window: the numbers worth comparing side by side."""
+    rows = []
+    for path, _m, payload in reports:
+        for rep in report_windows(payload):
+            rep = rep if isinstance(rep, dict) else {}
+            w, u = rep.get("window") or {}, rep.get("universe") or {}
+            rows.append({
+                "file": os.path.basename(path),
+                "window": w.get("label") or f"{w.get('start')}..{w.get('end')}",
+                "universe": u.get("mode"),
+                "signals": rep.get("signals_raw", rep.get("signals", 0)),
+                "in watchlist": rep.get("signals", 0),
+                "capped out": rep.get("displaced_by_cap", 0),
+                "trades": rep.get("closed", 0),
+                "win%": (None if rep.get("win_rate") is None
+                         else round(rep["win_rate"] * 100.0, 1)),
+                "avg R": (None if rep.get("avg_r") is None
+                          else round(rep["avg_r"], 2)),
+                "total R": round(rep.get("total_r") or 0.0, 2),
+                "maxDD%": round(rep.get("max_drawdown_pct") or 0.0, 2),
+                "final equity": rep.get("final_equity"),
+            })
+    return pd.DataFrame(rows)
+
+
+def view_compare(cfg):
+    """Every report on disk, side by side - the year-vs-year question."""
+    st.subheader("Compare runs")
+    reports = list_reports()
+    if not reports:
+        st.info("no reports yet - run a couple from the Manager screen")
+        return
+    df = compare_frame(reports)
+    if df.empty:
+        st.info("those reports hold no windows")
+        return
+    st.dataframe(df, hide_index=True)
+    names = [os.path.basename(p) for p, _, _ in reports]
+    pick = st.multiselect("overlay equity curves", names,
+                          default=names[:3], key="cmp_pick")
+    fig = go.Figure()
+    for path, _m, payload in reports:
+        base = os.path.basename(path)
+        if base not in pick:
+            continue
+        for rep in report_windows(payload):
+            rep = rep if isinstance(rep, dict) else {}
+            curve = rep.get("equity_curve") or []
+            if len(curve) < 2:
+                continue
+            label = f"{base}:{rep.get('window', {}).get('label') or 'all'}"
+            fig.add_trace(go.Scatter(x=[p.get("date") for p in curve],
+                                     y=[p.get("equity") for p in curve],
+                                     mode="lines", name=label))
+    if fig.data:
+        fig.update_layout(height=340, margin=dict(l=10, r=10, t=34, b=10),
+                          title="equity curves overlaid")
+        st.plotly_chart(fig, key="cmp_eq")
+    else:
+        st.caption("no closed trades in the selected reports - nothing to plot")
+    st.caption("A year-vs-year gap is only edge if the span, universe mode, "
+               "costs and trade rules match - check the `universe` column "
+               "above before reading a difference as skill.")
+    st.caption("Informational only - not financial advice.")
+
+
 def main():
     st.set_page_config(page_title="Scanner Dashboard", page_icon="📈",
                        layout="wide")
@@ -606,7 +963,7 @@ def main():
         st.title("📈 Scanner Dashboard")
         st.caption(f"reports: {len(reports)}  |  db: "
                    f"{'found' if os.path.exists(TRADES_DB) else 'missing'}")
-        views = ["Backtest", "Live trades", "Manager"]
+        views = ["Backtest", "Provenance", "Compare", "Live trades", "Manager"]
         view = st.radio("view", views,
                         index=views.index(cfg.get("default_view", "Backtest")))
         st.divider()
@@ -616,6 +973,10 @@ def main():
                    "--limit 15`")
     if view == "Backtest":
         view_backtest(cfg)
+    elif view == "Provenance":
+        view_provenance(cfg)
+    elif view == "Compare":
+        view_compare(cfg)
     elif view == "Live trades":
         view_live(cfg)
     else:
