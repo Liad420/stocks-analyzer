@@ -55,7 +55,13 @@ log = logging.getLogger(__name__)
 
 MANSFIELD_WINDOW = int(os.environ.get("STAGE2_MANSFIELD_WINDOW", "252"))
 MIN_COMMON_BARS = int(os.environ.get("STAGE2_MIN_COMMON", "200"))
-ADR_MIN = float(os.environ.get("STAGE2_ADR_MIN", "3.0"))
+ADR_MIN = float(os.environ.get("STAGE2_ADR_MIN", "2.2"))
+# Task 27.5: was 3.0. Paired with the squeeze requirement, a 3% ADR floor
+# rejected 4,991 bar-days of a top-100 mega-cap book in the 2024 replay
+# ("squeeze;adr" was the single biggest Stage-2 leak): the names that pass the
+# stack on a liquid leader simply do not range 3% per day. 2.2% keeps the gate
+# meaningful (a dead tape still fails it) without demanding mega-cap beta that
+# does not exist. The knob is STAGE2_ADR_MIN / the harness's --adr-min.
 EARNINGS_DAYS = int(os.environ.get("STAGE2_EARNINGS_DAYS", "5"))
 
 

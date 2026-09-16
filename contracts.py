@@ -102,6 +102,130 @@ def session_date(now=None) -> str:
     return ref.strftime("%Y-%m-%d")
 
 
+# ---------------------------------------------------------------------------
+# Costs: the venue's schedule, not a flat percentage of notional
+# ---------------------------------------------------------------------------
+class IBKRTieredCostModel:
+    """Interactive Brokers **Pro, Tiered** US equities commission — Task 27.1.
+
+    A flat ``commission_pct`` of notional mis-prices both ends of a US equity
+    swing book: it over-charges a small order (0.05% of a $3,000 fill = $1.50
+    where the venue bills the $0.35 floor) and it bears no relation to the
+    per-share schedule the venue actually publishes. This class IS that
+    schedule, in dollars — the unit ``Fill.commission`` already carries.
+
+    Parameters (IBKR Pro / Tiered / US stocks)::
+
+        base_per_share          0.0035   broker commission
+        pass_through_per_share  0.0025   exchange + clearing + regulatory est.
+        total_per_share         0.0060   billed per share, per order
+        min_order_fee           0.35     per ORDER floor
+        max_order_pct           0.01     1% of trade value ceiling
+
+    The fee for one fill is exactly::
+
+        raw    = shares * 0.0060
+        capped = min(raw, shares * price * 0.01)
+        fee    = max(0.35, capped)
+
+    ``reg_fees=True`` additionally bills the SELL-side regulatory pass-throughs
+    itemised: SEC Section 31 (~0.0000206 x value, sells) and FINRA TAF
+    (0.000195/share, sells, capped at 11.90/order). They are deliberately OFF by
+    default, because the 0.0025 pass-through above is itself an estimate of
+    exchange/clearing/regulatory cost and charging both would count the same
+    money twice. The switch exists so the folded and the itemised variant can be
+    compared rather than assumed.
+
+    Returns unrounded dollars, like every other cost in this module: rounding is
+    a reporting decision, and a self-check must be able to assert the formula.
+    """
+
+    def __init__(self, base_per_share: float = 0.0035,
+                 pass_through_per_share: float = 0.0025,
+                 min_order_fee: float = 0.35, max_order_pct: float = 0.01,
+                 reg_fees: bool = False, sec_rate: float = 0.0000206,
+                 taf_per_share: float = 0.000195, taf_cap: float = 11.90):
+        self.base_per_share = float(base_per_share)
+        self.pass_through_per_share = float(pass_through_per_share)
+        self.min_order_fee = float(min_order_fee)
+        self.max_order_pct = float(max_order_pct)
+        self.reg_fees = bool(reg_fees)
+        self.sec_rate = float(sec_rate)
+        self.taf_per_share = float(taf_per_share)
+        self.taf_cap = float(taf_cap)
+
+    @property
+    def total_per_share(self) -> float:
+        return self.base_per_share + self.pass_through_per_share
+
+    @property
+    def charges_anything(self) -> bool:
+        """True: a cost-bearing venue. The broker keys its nominal-R shortcut
+        off THIS, so the shortcut can never fire on a model that bills."""
+        return self.total_per_share > 0 or self.min_order_fee > 0
+
+    def regulatory(self, shares: int, price: float, side: str) -> float:
+        """SELL-side SEC + FINRA TAF, itemised (0.0 on a buy, 0.0 when off)."""
+        if not self.reg_fees or str(side).lower() != "sell":
+            return 0.0
+        n, px = abs(int(shares)), abs(float(price))
+        taf = min(n * self.taf_per_share, self.taf_cap)
+        return n * px * self.sec_rate + taf
+
+    def commission(self, shares: int, price: float, side: str = "buy") -> float:
+        """Dollars for ONE fill of ``shares`` at ``price``."""
+        n, px = abs(int(shares)), abs(float(price))
+        if not n or not px:
+            return 0.0
+        raw = n * self.total_per_share
+        capped = min(raw, n * px * self.max_order_pct)
+        return max(self.min_order_fee, capped) + self.regulatory(n, px, side)
+
+    def describe(self) -> dict:
+        """The report's cost block: what was charged, and by which rule."""
+        return {"model": "ibkr-tiered-pro", "per_share": self.total_per_share,
+                "base_per_share": self.base_per_share,
+                "pass_through_per_share": self.pass_through_per_share,
+                "min_order_fee": self.min_order_fee,
+                "max_order_pct": self.max_order_pct, "reg_fees": self.reg_fees}
+
+
+class FlatPctCostModel:
+    """The original ``policy.commission_pct`` of notional (Task 27.1c).
+
+    Kept because it is the honest cost basis of every number produced before
+    Phase 27, and because a zero-rate flat model is how the rule self-checks
+    isolate strategy behaviour from costs.
+    """
+
+    def __init__(self, pct: float = 0.0):
+        self.pct = float(pct or 0.0)
+
+    @property
+    def charges_anything(self) -> bool:
+        return self.pct > 0
+
+    def commission(self, shares: int, price: float, side: str = "buy") -> float:
+        return self.pct * abs(float(price)) * abs(int(shares))
+
+    def describe(self) -> dict:
+        return {"model": "flat-pct", "commission_pct": self.pct}
+
+
+def cost_model_for(policy):
+    """``policy.cost_model`` -> the venue schedule.
+
+    An unknown value falls back to the flat model (the documented pre-Phase-27
+    basis) instead of inventing a fee, and an explicit ``cost_model=`` argument
+    on the broker still wins — that is the seam tests and a future real adapter
+    use.
+    """
+    name = str(getattr(policy, "cost_model", "") or "").strip().lower()
+    if name in ("", "flat", "flat-pct", "pct"):
+        return FlatPctCostModel(getattr(policy, "commission_pct", 0.0))
+    return IBKRTieredCostModel()
+
+
 class SimulatedBroker:
     """A venue made of arithmetic: costs, slippage, cash, caps, marks.
 
@@ -116,8 +240,14 @@ class SimulatedBroker:
     stated reason rather than silently rounded up into a bigger bet.
     """
 
-    def __init__(self, policy: Policy | None = None):
+    def __init__(self, policy: Policy | None = None, cost_model=None):
         self.policy = policy or Policy.from_env()
+        # Task 27.1: the venue's own schedule (per-share tiered) unless the
+        # caller injects one — a check that only cares about the RULES passes a
+        # zero-rate FlatPctCostModel, so strategy behaviour stays isolated from
+        # cost behaviour instead of being entangled with it.
+        self.cost_model = (cost_model if cost_model is not None
+                           else cost_model_for(self.policy))
         self.cash = float(self.policy.capital)
         self.equity = float(self.policy.capital)
         self.positions: dict[str, Position] = {}
@@ -246,7 +376,7 @@ class SimulatedBroker:
                          f"cash {self.cash:,.2f} < one share at {entry:.2f}")
             return None
         shares = min(shares, affordable)         # cash is a hard cap, risk is not
-        commission = p.commission_pct * entry * shares
+        commission = self.cost_model.commission(shares, entry, "buy")
         self.cash -= entry * shares + commission
         pos = Position(proposal=prop, entry_date=event.date, entry_fill=entry,
                        shares=shares, stop=prop.stop, stop_initial=prop.stop,
@@ -264,12 +394,14 @@ class SimulatedBroker:
             return None
         p = self.policy
         exit_fill = price * (1 - p.slippage_pct) if p.slippage_pct else price
-        exit_commission = p.commission_pct * exit_fill * pos.shares
+        exit_commission = self.cost_model.commission(pos.shares, exit_fill,
+                                                     "sell")
         gross = (exit_fill - pos.entry_fill) * pos.shares
         pnl = gross - pos.commission_paid - exit_commission
         risk_dollars = pos.risk_per_share * pos.shares
         r = gross / risk_dollars if risk_dollars else 0.0
-        if not p.commission_pct and not p.slippage_pct and why == "target":
+        if not self.cost_model.charges_anything and not p.slippage_pct \
+                and why == "target":
             # zero-cost runs report the NOMINAL multiple: rounding the target
             # price to 2dp would otherwise leak a 2.4999 into the statistics.
             r = pos.proposal.r_target
@@ -597,8 +729,11 @@ if __name__ == "__main__":            # offline, zero network, temp DB only
     sig = SignalEvent(ticker="AAA", signal_date=pd.Timestamp("2024-06-03"),
                       level=110.0, atr14=2.0, mansfield_rs=42.0, adr_pct=5.0,
                       sector="Technology")
+    # cost_model="flat" at a zero rate: these checks are about the RULES, so
+    # they run on a venue that charges nothing. Task 27.1's IBKR schedule is
+    # asserted separately, against its own published formula.
     _pol = Policy(capital=100_000.0, risk_pct=0.01, commission_pct=0.0,
-                  slippage_pct=0.0)
+                  slippage_pct=0.0, cost_model="flat")
     prop, why = plan_order(sig, _pol)
     assert why == "ok", why
 
@@ -612,11 +747,17 @@ if __name__ == "__main__":            # offline, zero network, temp DB only
     day1 = _ev("AAA", 108.0, 111.0, 107.5, 110.5, "2024-06-04")   # signal bar
     assert b.submit(prop, day1) is None, "submit must NOT fill on the signal bar"
     assert b.book()["pending"] == ["AAA"], b.book()["pending"]
-    # ... a bar that never trades through the level burns the armed session
+    # ... a bar that never trades through the level burns ONE armed session -
+    # and Task 27.2 arms THREE, so the order stays live past the first miss
     _slow = _ev("AAA", 109.0, 109.5, 108.0, 109.0, "2024-06-05")
     assert b.on_bar(_slow) == (), "no breakout -> no fill"
-    assert b.book()["pending"] == [] and not b.positions, "order must expire"
+    assert b.book()["pending"] == ["AAA"], "miss 1 of 3 must not expire it"
+    assert b.on_bar(replace(_slow, date=pd.Timestamp("2024-06-06"))) == ()
+    assert b.book()["pending"] == ["AAA"], "miss 2 of 3 must not expire it"
+    assert b.on_bar(replace(_slow, date=pd.Timestamp("2024-06-07"))) == ()
+    assert b.book()["pending"] == [] and not b.positions, "miss 3 of 3 expires it"
     assert b.rejections[-1].reason == "no breakout (expired)", b.rejections[-1]
+    assert "3 session(s)" in b.rejections[-1].detail, b.rejections[-1]
     # ... a gap above the level CANCELS (the live trigger never chases)
     b.submit(prop, day1)
     b.on_bar(_ev("AAA", 111.0, 113.0, 110.5, 112.0, "2024-06-05"))
@@ -698,6 +839,41 @@ if __name__ == "__main__":            # offline, zero network, temp DB only
     ktrade = kb.closed[0]
     assert 0 < ktrade.r < _pol.target_r, ktrade    # costs are never free
     assert ktrade.pnl < (117.5 - 110.0) * kpos.shares, ktrade
+
+    # --- Task 27.1: the IBKR Pro Tiered schedule, asserted at its edges -----
+    ibkr = IBKRTieredCostModel()
+    assert abs(ibkr.total_per_share - 0.0060) < 1e-12, ibkr.total_per_share
+    assert abs(ibkr.commission(100, 50.0) - 0.60) < 1e-12, "per-share raw fee"
+    assert ibkr.commission(1, 20.0) == 0.35, "the $0.35 per-order floor"
+    assert abs(ibkr.commission(100_000, 0.10) - 100.0) < 1e-9, \
+        "1% of the $10,000 trade value caps $600 of per-share fees"
+    assert ibkr.commission(0, 50.0) == 0.0 and ibkr.commission(10, 0.0) == 0.0
+    assert ibkr.charges_anything, "a cost-bearing venue says so"
+    assert not FlatPctCostModel(0.0).charges_anything, "zero rate = free"
+    # regulatory pass-throughs are OFF by default (the $0.0025 already covers
+    # them) and itemise on SELLS only, when asked
+    assert ibkr.regulatory(1_000, 50.0, "sell") == 0.0, "folded by default"
+    _reg = IBKRTieredCostModel(reg_fees=True)
+    _sec = 1_000 * 50.0 * 0.0000206
+    assert abs(_reg.regulatory(1_000, 50.0, "sell") - (_sec + 0.195)) < 1e-12
+    assert _reg.regulatory(1_000, 50.0, "buy") == 0.0, "a buy pays no SEC/TAF"
+    assert abs(_reg.regulatory(100_000, 50.0, "sell")
+               - (100_000 * 50.0 * 0.0000206 + 11.90)) < 1e-6, "TAF caps at 11.90"
+    # ... and the broker bills through the model on BOTH sides of a round trip
+    _ib = SimulatedBroker(Policy(capital=100_000.0, risk_pct=0.01,
+                                 slippage_pct=0.0))
+    assert isinstance(_ib.cost_model, IBKRTieredCostModel), _ib.cost_model
+    _ib.submit(plan_order(sig, _ib.policy)[0], day1)
+    _entry = _ib.on_bar(_trigger)[0]
+    assert _entry.commission == _ib.cost_model.commission(_entry.shares,
+                                                          _entry.price, "buy")
+    _exit = _ib.on_bar(_ev("AAA", 112.0, 118.0, 111.0, 117.0, "2024-06-06"))[0]
+    assert _exit.commission == _ib.cost_model.commission(_exit.shares,
+                                                         _exit.price, "sell")
+    assert _ib.closed[0].pnl < (117.5 - 110.0) * _entry.shares, \
+        "the round trip pays two real fees, not one percentage"
+    assert _ib.closed[0].exit_reason == "target", _ib.closed[0]
+    assert _ib.cost_model.describe()["model"] == "ibkr-tiered-pro"
 
     # --- one metrics entry point for any venue's book -----------------------
     rep = report_from_book(b.book())

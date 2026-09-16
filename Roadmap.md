@@ -774,7 +774,7 @@ logic; gap-through-target locks the MOC-equivalent gain at next open.*
 > what a real venue charges. The strategy knobs (27.2-27.5) then move on top of
 > a correct cost basis, and 27.6 re-runs the SAME window so the measured delta
 > is the policy, not the accounting.
-- [ ] Task 27.1 *(FIRST — the cost basis)*: **IBKR Pro Tiered US equities cost
+- [x] Task 27.1 ✅ Done & self-tested 2026-09-16 *(FIRST — the cost basis)*: **IBKR Pro Tiered US equities cost
   model** in `contracts.py`, replacing the flat percentage of notional for the
   replay path.
   - 27.1a `IBKRTieredCostModel`: `base_per_share=0.0035` +
@@ -805,7 +805,7 @@ logic; gap-through-target locks the MOC-equivalent gain at next open.*
     shares @ $0.10 hits the 1% cap ($100, not $600); a SELL adds SEC+TAF only
     with `reg_fees=True`; TAF stops at $11.90. `test_harness.py` green, and a
     replayed trade's `commission` equals the model's dollars.
-- [ ] Task 27.2: **Multi-session trigger window** — `Policy.trigger_sessions`
+- [x] Task 27.2 ✅ Done & self-tested 2026-09-16: **Multi-session trigger window** — `Policy.trigger_sessions`
   1 -> 3 (the live contract and the replay move together: the field is frozen in
   `strategy_core.Policy` and both engines read it), env
   `BACKTEST_TRIGGER_SESSIONS`, harness `--trigger-sessions`, Manager "trigger
@@ -815,7 +815,7 @@ logic; gap-through-target locks the MOC-equivalent gain at next open.*
   - Verify: a signal that breaks on day 2 or 3 FILLS; one that never breaks
     still expires and its rejection detail names all 3 sessions; `gap-open`
     still cancels on any of the 3 days (never chased).
-- [ ] Task 27.3: **ATR trailing stop ON by default** — `Policy.trail_atr`
+- [x] Task 27.3 ✅ Done & self-tested 2026-09-16: **ATR trailing stop ON by default** — `Policy.trail_atr`
   0.0 -> 2.0 with `trail_activate_r=1.0` (the trail only engages once the trade
   is 1R in profit). The ratchet reads surviving highs only
   (`position.high_water`, set from PRIOR bars) so it cannot look ahead, and it
@@ -824,7 +824,7 @@ logic; gap-through-target locks the MOC-equivalent gain at next open.*
     monotonically and never loosens on a pullback; a synthetic +2R-then-reverse
     trade exits above its initial stop instead of at -1.0R; the WDC/SHOP/SCCO
     shape (MFE then round-trip) exits >= 0R.
-- [ ] Task 27.4: **Break-even rule** — new `Policy.breakeven_at_r: float = 1.0`
+- [x] Task 27.4 ✅ Done & self-tested 2026-09-16: **Break-even rule** — new `Policy.breakeven_at_r: float = 1.0`
   (0 = off) implemented in the ONE place stops are decided
   (`strategy_core.exit_decision`) as a FLOOR: `eff = max(stop, entry when
   open_r >= breakeven_at_r, trail)`, reported with its own `exit_reason`
@@ -834,7 +834,7 @@ logic; gap-through-target locks the MOC-equivalent gain at next open.*
   - Verify: at exactly +1.0R the effective stop equals the entry price; a trade
     that reaches +1.0R then reverses exits at ~0R (never < -0.2R after costs);
     a trade that never reaches +1.0R keeps its untouched initial stop.
-- [ ] Task 27.5: **ADR floor calibration** — `STAGE2_ADR_MIN` default 3.0 -> 2.2
+- [x] Task 27.5 ✅ Done & self-tested 2026-09-16: **ADR floor calibration** — `STAGE2_ADR_MIN` default 3.0 -> 2.2
   in `stage2_precision.py` (the production gate: one default, documented) plus
   the dashboard default, and a real `--adr-min` flag on the harness that
   overrides the production module's constant at runtime and says so, rather
@@ -851,7 +851,7 @@ logic; gap-through-target locks the MOC-equivalent gain at next open.*
   a result, not a failure.
   - Verify: same command, only the policy differing; every trade with
     MFE >= 1.5R exits above -0.5R; the report opens clean in the dashboard.
-- [ ] Task 27.7: **SSOT + UI hygiene** — the Manager exposes all six knobs
+- [x] Task 27.7 ✅ Done & self-tested 2026-09-16: **SSOT + UI hygiene** — the Manager exposes all six knobs
   (`--trigger-sessions`, `--trail-atr`, `--trail-activate-r`,
   `--breakeven-at-r`, `--adr-min`, `--cost-model`) as real flags *and* env, the
   printed command shows every one of them, presets carry them, and the legacy

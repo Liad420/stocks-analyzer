@@ -68,6 +68,8 @@ KNOB_ENV = {
     "slippage_pct": "BACKTEST_SLIPPAGE_PCT",
     "trail_atr": "BACKTEST_TRAIL_ATR",
     "trail_activate_r": "BACKTEST_TRAIL_ACTIVATE_R",
+    "breakeven_at_r": "BACKTEST_BREAKEVEN_AT_R",
+    "cost_model": "BACKTEST_COST_MODEL",
     "watchlist_cap": "BACKTEST_WATCHLIST_CAP",
     "mcap_mode": "BACKTEST_MCAP_MODE",
 }
@@ -89,8 +91,8 @@ DEFAULT_CFG = {
     # (ETF proxies by default; ^GSPC/^IXIC/^RUT/GLD/BTC-USD all work too).
     "bench": "SPY,QQQ,IWM",
     "min_price": 15.0, "min_vol": 1000000.0, "min_mcap": 1e9,
-    "adx_min": 20.0, "adr_min": 3.0, "mansfield_window": 252,
-    "max_coil_pct": 0.0, "trigger_sessions": 1,
+    "adx_min": 20.0, "adr_min": 2.2, "mansfield_window": 252,
+    "max_coil_pct": 0.0, "trigger_sessions": 3,
     "stop_atr": 1.5, "target_r": 2.5,
     # pipeline fidelity (Task 20.8): mirror service_a daily watchlist,
     # pay real costs, trail the stop - the live engine does all three.
@@ -99,7 +101,10 @@ DEFAULT_CFG = {
     "mcap_mode": "today",          # today | scaled | none
     "watchlist_cap": 15,
     "commission_pct": 0.0005, "slippage_pct": 0.001,
-    "trail_atr": 0.0, "trail_activate_r": 1.0,
+    "trail_atr": 2.0, "trail_activate_r": 1.0, "breakeven_at_r": 1.0,
+    # Task 27.1: the venue schedule, not a percentage of notional. "flat" =
+    # the historical commission_pct above (kept for pre-Phase-27 comparison).
+    "cost_model": "ibkr-tiered",
     "use_cache": True, "refresh_cache": False,
     "show_rationale": False, "compact": True, "max_rows": 200,
 }
@@ -269,8 +274,18 @@ def build_command(cfg, out_path):
         cmd += ["--universe-file", cfg["universe_file"].strip()]
     cmd += ["--mcap-mode", str(cfg.get("mcap_mode") or "today"),
             "--watchlist-cap", str(int(cfg.get("watchlist_cap") or 0)),
-            "--commission", str(cfg.get("commission_pct") or 0.0),
-            "--slippage", str(cfg.get("slippage_pct") or 0.0)]
+            "--slippage", str(cfg.get("slippage_pct") or 0.0),
+            # Phase 27: every policy knob is a REAL flag here, not only an env
+            # var, so the printed command IS the whole run - copy, paste, get
+            # the same numbers.
+            "--adr-min", str(cfg.get("adr_min") if cfg.get("adr_min") is not None
+                              else 2.2),
+            "--trigger-sessions", str(int(cfg.get("trigger_sessions") or 1)),
+            "--breakeven-at-r", str(cfg.get("breakeven_at_r") or 0.0),
+            "--cost-model", str(cfg.get("cost_model") or "ibkr-tiered")]
+    if str(cfg.get("cost_model") or "").strip().lower() in ("flat", "flat-pct"):
+        # the flat rate only means anything when the flat model is selected
+        cmd += ["--commission", str(cfg.get("commission_pct") or 0.0)]
     if float(cfg.get("trail_atr") or 0):
         cmd += ["--trail-atr", str(cfg["trail_atr"]),
                 "--trail-activate-r", str(cfg.get("trail_activate_r", 1.0))]
@@ -658,7 +673,9 @@ def view_manager(cfg):
             trigger_sessions = st.slider(
                 "trigger window (sessions armed)", 1, 5,
                 int(cfg["trigger_sessions"]), 1,
-                help="1 = next session only (the original rule)")
+                help="sessions an armed setup waits for its breakout. 1 = next "
+                     "session only (the original rule, which expired runners "
+                     "like NVDA in 2024); 3 = Task 27.2's default.")
             stop_atr = st.slider("stop = entry - x * ATR14", 0.5, 5.0,
                                  float(cfg["stop_atr"]), 0.1)
             target_r = st.slider("target = entry + xR", 1.0, 5.0,
@@ -695,10 +712,20 @@ def view_manager(cfg):
                 help="service_a keeps the top 15 by Mansfield RS per day; "
                      "0 = trade every survivor (over-counts)")
         with f3:
+            cost_model = st.selectbox(
+                "commission model", ["ibkr-tiered", "flat"],
+                index=(0 if str(cfg.get("cost_model") or "ibkr-tiered")
+                       .strip().lower() not in ("flat", "flat-pct") else 1),
+                help="ibkr-tiered (Task 27.1) = the real IBKR Pro per-share "
+                     "schedule: $0.0060/share, $0.35 per-order floor, 1% of "
+                     "trade value cap. flat = the historical "
+                     "percentage-of-notional rate below, kept so any "
+                     "pre-Phase-27 number can be reproduced.")
             commission_pct = st.number_input(
-                "commission % per side",
+                "commission % per side (flat model only)",
                 value=float(cfg.get("commission_pct", 0.0005)) * 100.0,
-                step=0.01, format="%.3f")
+                step=0.01, format="%.3f",
+                help="ignored while commission model = ibkr-tiered")
             slippage_pct = st.number_input(
                 "slippage % per side",
                 value=float(cfg.get("slippage_pct", 0.001)) * 100.0,
@@ -710,6 +737,12 @@ def view_manager(cfg):
             trail_activate_r = st.number_input(
                 "trail activates at R",
                 value=float(cfg.get("trail_activate_r", 1.0)), step=0.1)
+            breakeven_at_r = st.number_input(
+                "break-even at R (0 = off)",
+                value=float(cfg.get("breakeven_at_r", 1.0)), step=0.25,
+                help="Task 27.4: once the trade is this many R in profit the "
+                     "stop moves to the fill price, so a winner that reverses "
+                     "exits at break-even instead of -1R.")
             use_cache = st.checkbox("use bar cache",
                                     bool(cfg.get("use_cache", True)))
             refresh_cache = st.checkbox("force refetch",
@@ -734,6 +767,7 @@ def view_manager(cfg):
         "slippage_pct": float(slippage_pct) / 100.0,
         "trail_atr": float(trail_atr),
         "trail_activate_r": float(trail_activate_r),
+        "breakeven_at_r": float(breakeven_at_r), "cost_model": cost_model,
         "use_cache": bool(use_cache), "refresh_cache": bool(refresh_cache),
     })
     out_path = out_name if os.path.isabs(out_name) else os.path.join(HERE, out_name)

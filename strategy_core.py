@@ -76,15 +76,26 @@ class Policy:
 
     stop_atr: float = 1.5            # stop = entry - stop_atr * ATR14
     target_r: float = 2.5            # target = entry + target_r * risk
-    trigger_sessions: int = 1        # sessions a signal stays armed
+    trigger_sessions: int = 3        # Task 27.2: sessions a signal stays armed
+    # (was 1: the 2024 replay armed NVDA 8 times and filled NONE because the
+    # breakout came on day 2-3 — a one-session window measured latency, not the
+    # setup.)
     max_coil_pct: float = 0.0        # coil-tightness cap, 0 = off
-    trail_atr: float = 0.0           # trailing stop distance in ATR, 0 = off
+    trail_atr: float = 2.0           # Task 27.3: ATR distance, 0 = off
+    # (was 0.0: the stop never moved, so WDC +1.98R / SHOP +1.69R / SCCO +1.63R
+    # of open profit round-tripped into full -1.0R losses.)
     trail_activate_r: float = 1.0    # trail only after this much open profit
+    breakeven_at_r: float = 1.0      # Task 27.4: stop -> fill price, 0 = off
     max_hold: int = 60               # time exit in sessions, 0 = hold to end
     watchlist_cap: int = 15          # WATCHLIST_MAX (daily RS ranking)
     risk_pct: float = 0.01           # 1% equity risk per trade (Task 22.3)
     capital: float = 100_000.0
-    commission_pct: float = 0.0005   # per side, on notional
+    commission_pct: float = 0.0005   # legacy flat %/side (cost_model="flat")
+    # Task 27.1: WHICH cost model the venue charges. "ibkr-tiered" = the real
+    # IBKR Pro per-share schedule (contracts.IBKRTieredCostModel: 0.0060/share,
+    # $0.35 floor, 1% cap); "flat" = the historical commission_pct of notional,
+    # kept so any pre-Phase-27 number can be reproduced and compared.
+    cost_model: str = "ibkr-tiered"
     slippage_pct: float = 0.001      # per side, adverse
     max_positions: int = 0           # concurrent positions, 0 = unlimited
     sector_max_positions: int = 0    # Task 22.8 sector cap, 0 = off
@@ -113,11 +124,13 @@ class Policy:
             trail_atr=_f("BACKTEST_TRAIL_ATR", d.trail_atr),
             trail_activate_r=_f("BACKTEST_TRAIL_ACTIVATE_R",
                                 d.trail_activate_r),
+            breakeven_at_r=_f("BACKTEST_BREAKEVEN_AT_R", d.breakeven_at_r),
             max_hold=_i("BACKTEST_MAX_HOLD_DAYS", d.max_hold),
             watchlist_cap=_i("BACKTEST_WATCHLIST_CAP", d.watchlist_cap),
             risk_pct=_f("BACKTEST_RISK_PCT", d.risk_pct),
             capital=_f("BACKTEST_CAPITAL", d.capital),
             commission_pct=_f("BACKTEST_COMMISSION_PCT", d.commission_pct),
+            cost_model=_env("BACKTEST_COST_MODEL", d.cost_model),
             slippage_pct=_f("BACKTEST_SLIPPAGE_PCT", d.slippage_pct),
             max_positions=_i("BACKTEST_MAX_POSITIONS", d.max_positions),
             sector_max_positions=_i("BACKTEST_SECTOR_MAX_POSITIONS",
@@ -461,21 +474,40 @@ def exit_decision(position: Position, event: MarketEvent,
     ``position.bars_held`` must already equal (this bar - entry bar) when
     called; the caller increments it on a hold. Returns (None, "hold") when
     nothing happened.
+
+    Two floors can raise it, both from data already survived and both only ever
+    UP: ``policy.trail_atr`` ratchets behind the high-water mark (Task 27.3) and
+    ``policy.breakeven_at_r`` lifts it to the price actually paid once the trade
+    has paid for itself (Task 27.4). The higher wins, a tie belongs to the trail
+    (the tighter, data-driven rule), and the returned reason names the rule that
+    fired — the report and Task 21.2's why-block need to say WHICH stop saved
+    the trade.
     """
     eff = position.stop
-    if policy.trail_atr and position.atr14 and position.risk_per_share > 0:
+    open_r = 0.0
+    if position.risk_per_share > 0:
         open_r = ((position.high_water - position.proposal.entry)
                   / position.risk_per_share)
-        if open_r >= policy.trail_activate_r:
-            tightened = round(position.high_water
-                              - policy.trail_atr * position.atr14, 2)
-            if tightened > eff:
-                eff = tightened
+    # Task 27.4: break-even floor. entry_fill (slippage included) is the price
+    # actually paid for the position and the price the P&L is measured from, so
+    # that - not the untouched level - is what break-even has to mean here.
+    if (policy.breakeven_at_r and position.risk_per_share > 0
+            and open_r >= policy.breakeven_at_r):
+        eff = max(eff, position.entry_fill)
+    trail = None
+    if (policy.trail_atr and position.atr14 and position.risk_per_share > 0
+            and open_r >= policy.trail_activate_r):
+        trail = round(position.high_water - policy.trail_atr * position.atr14, 2)
+        if trail > eff:
+            eff = trail
     hit_stop, hit_target = event.low <= eff, event.high >= position.target
     if hit_stop:
         if eff > position.stop_initial:
-            return eff, ("trailing stop (ambiguous bar — trail assumed)"
-                         if hit_target else "trailing stop")
+            moved = ("trailing stop" if trail is not None and trail >= eff
+                     else "break-even stop")
+            suffix = ("ambiguous bar — trail assumed" if moved == "trailing stop"
+                      else "ambiguous bar — stop assumed")
+            return eff, f"{moved} ({suffix})" if hit_target else moved
         return eff, ("stop (ambiguous bar — stop assumed)"
                      if hit_target else "stop")
     if hit_target:
@@ -692,8 +724,22 @@ if __name__ == "__main__":                       # offline, zero network
 
     # --- Policy: env-driven, defaults are the live contract -----------------
     _p = Policy.from_env()
-    assert (_p.stop_atr, _p.target_r, _p.trigger_sessions) == (1.5, 2.5, 1), _p
+    # The live contract as of Phase 27: three armed sessions, an ATR trail, a
+    # break-even floor and the venue's own per-share cost model.
+    assert (_p.stop_atr, _p.target_r, _p.trigger_sessions) == (1.5, 2.5, 3), _p
+    assert (_p.trail_atr, _p.trail_activate_r) == (2.0, 1.0), _p
+    assert _p.breakeven_at_r == 1.0 and _p.cost_model == "ibkr-tiered", _p
     assert _p.max_hold == 60 and _p.watchlist_cap == 15, _p
+    # ... and every one of them is still one env var away from the old rule
+    _os.environ["BACKTEST_TRIGGER_SESSIONS"] = "1"
+    assert Policy.from_env().trigger_sessions == 1, "27.2 is a default, not a lock"
+    del _os.environ["BACKTEST_TRIGGER_SESSIONS"]
+    _os.environ["BACKTEST_COST_MODEL"] = "flat"
+    assert Policy.from_env().cost_model == "flat", "27.1's model is selectable"
+    del _os.environ["BACKTEST_COST_MODEL"]
+    _os.environ["BACKTEST_BREAKEVEN_AT_R"] = "0"
+    assert Policy.from_env().breakeven_at_r == 0.0, "27.4 can be switched off"
+    del _os.environ["BACKTEST_BREAKEVEN_AT_R"]
     _os.environ["BACKTEST_STOP_ATR"] = "2.0"
     assert Policy.from_env().stop_atr == 2.0, "env overlay must win"
     del _os.environ["BACKTEST_STOP_ATR"]
@@ -793,6 +839,29 @@ if __name__ == "__main__":                       # offline, zero network
     pos.high_water = 114.0
     assert exit_decision(pos, _ev(111.0, 118.0, 108.0, 112.0), _tp) == \
         (110.0, "trailing stop (ambiguous bar — trail assumed)"), "ambiguous"
+    # break-even floor (Task 27.4): once the trade is >= breakeven_at_r in
+    # profit the stop leaves its initial level and parks at the FILL price -
+    # but only when the trail is not already tighter.
+    _be = Policy(trail_atr=0.0, breakeven_at_r=1.0)
+    pos.high_water = 113.0            # exactly +1.0R of open profit
+    _br = exit_decision(pos, _ev(111.0, 112.0, 108.0, 109.0), _be)
+    assert _br == (110.0, "break-even stop"), _br
+    assert _br[0] == pos.entry_fill > pos.stop_initial, "floor above the stop"
+    pos.high_water = 112.9            # under +1R -> the original stop still rules
+    assert exit_decision(pos, _ev(111.0, 112.0, 106.0, 106.5), _be) == \
+        (107.0, "stop"), "the floor must not arm early"
+    pos.high_water = 114.0            # floor armed -> the ambiguous bar is real
+    assert exit_decision(pos, _ev(111.0, 118.0, 108.0, 112.0), _be) == \
+        (110.0, "break-even stop (ambiguous bar — stop assumed)"), "ambiguous"
+    _off = Policy(trail_atr=0.0, breakeven_at_r=0.0)   # 0 = the old behaviour
+    pos.high_water = 114.0
+    assert exit_decision(pos, _ev(111.0, 112.0, 106.0, 106.5), _off) == \
+        (107.0, "stop"), "breakeven_at_r=0 restores the initial stop"
+    # the trail wins a tie with the floor (it is the tighter, data-driven rule)
+    _tie = Policy(trail_atr=2.0, trail_activate_r=1.0, breakeven_at_r=1.0)
+    pos.high_water = 114.0            # floor 110.00, trail 114 - 4 = 110.00
+    assert exit_decision(pos, _ev(111.0, 112.0, 109.0, 110.0), _tie) == \
+        (110.0, "trailing stop"), "a tie belongs to the trail"
     pos.high_water = 112.0
     pos.bars_held = _p.max_hold
     assert exit_decision(pos, _ev(110.0, 111.0, 109.5, 110.5), _p) == \

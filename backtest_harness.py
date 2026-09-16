@@ -82,6 +82,8 @@ _OVERRIDES = (("capital", "--capital", float),
               ("slippage_pct", "--slippage", float),
               ("trail_atr", "--trail-atr", float),
               ("trail_activate_r", "--trail-activate-r", float),
+              ("breakeven_at_r", "--breakeven-at-r", float),
+              ("cost_model", "--cost-model", str),
               ("max_positions", "--max-positions", int),
               ("sector_max_positions", "--sector-max", int))
 
@@ -98,6 +100,34 @@ def policy_for(cfg=None) -> Policy:
         if value not in (None, True):
             over[field] = cast(value)
     return replace(policy, **over) if over else policy
+
+
+def apply_gate_overrides(cfg=None) -> list:
+    """CLI -> the PRODUCTION gate modules' own constants (Task 27.5).
+
+    The ADR floor lives in ``stage2_precision`` as a module constant read from
+    STAGE2_* at import. A replay that wants a different floor must move that
+    SAME constant — re-implementing the gate inside the adapter is precisely how
+    two engines drift apart. The notes are returned so the caller can put them
+    in the report's ``biases``: an override is never silent about itself.
+    """
+    notes = []
+    adr = _flag(cfg, "--adr-min")
+    if adr not in (None, True):
+        was = stage2_precision.ADR_MIN
+        stage2_precision.ADR_MIN = float(adr)
+        notes.append(f"gate override: ADR_MIN {was:g}% -> {float(adr):g}% "
+                     f"(stage2_precision.ADR_MIN, via --adr-min)")
+    return notes
+
+
+def _cost_text(policy) -> str:
+    """One line naming the cost model in force (Task 27.1)."""
+    name = str(getattr(policy, "cost_model", "") or "").strip().lower()
+    if name in ("flat", "flat-pct", "pct"):
+        return f"{policy.commission_pct:.4%}/side flat commission"
+    return ("IBKR Pro Tiered per-share: $0.0060/share, $0.35 order floor, 1% of "
+            "value cap (contracts.IBKRTieredCostModel)")
 
 
 def windows_for(cfg=None) -> list:
@@ -438,8 +468,11 @@ def _biases(policy, cfg, mcap_mode, label, start, end) -> list:
            "a gate",
            "prices: split-adjusted, NOT dividend-adjusted (Task 20.6) - a "
            "dividend payer's benchmark therefore understates total return",
-           f"costs: {policy.commission_pct:.4%}/side commission + "
-           f"{policy.slippage_pct:.4%}/side adverse slippage on entry AND exit"]
+           f"costs: {_cost_text(policy)} + "
+           f"{policy.slippage_pct:.4%}/side adverse slippage on entry AND exit",
+           f"trade management: break-even at {policy.breakeven_at_r:g}R, ATR "
+           f"trail {policy.trail_atr:g}xATR once {policy.trail_activate_r:g}R "
+           f"in profit, trigger window {policy.trigger_sessions} session(s)"]
     stride = int(_flag(cfg, "--step", STEP) or 1)
     if stride > 1:
         out.append(f"stride: only 1 session in {stride} is evaluated for new "
@@ -508,7 +541,7 @@ def run(rows, fetch=None, span=None, policy=None, warmup=None, step=None,
         span=span, requested=len(rows), tickers=sorted(frames), dropped=dropped,
         universe={"mode": _universe_mode(cfg), "requested": len(rows),
                   "kept": len(frames), "mcap_mode": mcap_mode},
-        costs=asdict(policy),
+        costs={**asdict(policy), "venue": broker.cost_model.describe()},
         biases=biases,
         # --- the funnel: every "no" is a counted reason, not a shrug ------
         signals=raw - displaced, signals_raw=raw, displaced_by_cap=displaced,
@@ -562,6 +595,7 @@ def run_windows(rows, cfg=None, fetch=None, bench=None, bench_errors=None) -> li
     cfg = list(cfg or ())
     span = str(_flag(cfg, "--span", SPAN) or SPAN)
     policy = policy_for(cfg)
+    gate_notes = apply_gate_overrides(cfg)      # Task 27.5, before any window
     warmup = int(_flag(cfg, "--warmup", MIN_BARS) or MIN_BARS)
     step = int(_flag(cfg, "--step", STEP) or STEP)
     out = []
@@ -569,6 +603,8 @@ def run_windows(rows, cfg=None, fetch=None, bench=None, bench_errors=None) -> li
         rep, _broker = run(rows, fetch=fetch, span=span, policy=policy,
                            warmup=warmup, step=step, window=(label, start, end),
                            bench=bench, bench_errors=bench_errors, cfg=cfg)
+        if gate_notes:
+            rep["biases"] = list(rep.get("biases") or []) + gate_notes
         out.append(rep)
     return out
 

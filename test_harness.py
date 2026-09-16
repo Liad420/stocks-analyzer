@@ -15,8 +15,9 @@ import json
 
 import pandas as pd
 
-from backtest_harness import (load, load_benchmarks, policy_for, run,
-                              signal_on, universe_rows, windows_for)
+from backtest_harness import (apply_gate_overrides, load, load_benchmarks,
+                              policy_for, run, signal_on, universe_rows,
+                              windows_for)
 from contracts import benchmark_returns, format_report
 from strategy_core import Policy, UNCLASSIFIED
 
@@ -73,8 +74,10 @@ def main() -> int:
     assert rep["equity_curve"][-1]["equity"] == rep["final_equity"], rep
     for t in rep["trades"]:
         assert t["shares"] > 0 and t["exit_reason"] in (
-            "stop", "target", "trailing stop", "trailing stop (ambiguous bar "
-            "— trail assumed)") or t["exit_reason"].startswith("time exit"), t
+            "stop", "target", "trailing stop", "break-even stop",
+            "trailing stop (ambiguous bar — trail assumed)",
+            "break-even stop (ambiguous bar — stop assumed)") \
+            or t["exit_reason"].startswith("time exit"), t
         assert t["sector"] == "Technology", t
     assert UNCLASSIFIED not in rep["sector_exposure"], rep["sector_exposure"]
     assert rep["sector_exposure"]["Technology"]["trades"] == len(rep["trades"])
@@ -122,6 +125,36 @@ def main() -> int:
     assert dead["signals_raw"] == 0 and dead["closed"] == 0, dead["signals_raw"]
     assert "window 2026" in " ".join(dead["biases"]), dead["biases"]
     assert policy_for(["--risk", "0.02", "--watchlist-cap", "3"]).risk_pct == 0.02
+
+    # --- Phase 27: the knobs the dashboard now sends are HONOURED -----------
+    _def = policy_for([])
+    assert (_def.trigger_sessions, _def.trail_atr) == (3, 2.0), _def
+    assert (_def.breakeven_at_r, _def.cost_model) == (1.0, "ibkr-tiered"), _def
+    _cli = policy_for(["--trigger-sessions", "1", "--trail-atr", "0",
+                       "--trail-activate-r", "1.5", "--breakeven-at-r", "0.5",
+                       "--cost-model", "flat"])
+    assert (_cli.trigger_sessions, _cli.trail_atr) == (1, 0.0), _cli
+    assert (_cli.trail_activate_r, _cli.breakeven_at_r) == (1.5, 0.5), _cli
+    assert _cli.cost_model == "flat", _cli
+    # ... and --adr-min moves the PRODUCTION gate's own constant (27.5) instead
+    # of a copy of that gate living inside this adapter
+    import stage2_precision as _s2
+    _was = _s2.ADR_MIN
+    try:
+        _notes = apply_gate_overrides(["--adr-min", "2.6"])
+        assert _s2.ADR_MIN == 2.6, _s2.ADR_MIN
+        assert _notes and "2.6" in _notes[0], _notes
+        assert apply_gate_overrides([]) == [], "no flag -> no note, no change"
+        assert _s2.ADR_MIN == 2.6, "an empty override must not reset the floor"
+    finally:
+        _s2.ADR_MIN = _was
+    assert _s2.ADR_MIN == _was, "the constant is restored after the check"
+    # the cost basis really is the venue's schedule, in the report (27.1)
+    assert rep["costs"]["cost_model"] == "ibkr-tiered", rep["costs"]
+    assert rep["costs"]["venue"]["model"] == "ibkr-tiered-pro", rep["costs"]
+    _flat_rep, _ = run(rows, fetch=fetch, warmup=260,
+                       policy=Policy(capital=100_000.0, cost_model="flat"))
+    assert _flat_rep["costs"]["venue"]["model"] == "flat-pct", _flat_rep["costs"]
 
     # --- the comparison lines: ANY symbol, rebased, never silently lost ----
     bench, bench_err = load_benchmarks(
