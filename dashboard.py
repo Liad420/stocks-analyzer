@@ -17,7 +17,8 @@ Every run is a plain `backtest_harness.py --live ...` subprocess (the legacy
 knobs the strategy core reads, so anything shown here is reproducible in a
 terminal (the Manager prints the exact command + env).
 
-Run:  venv python -m streamlit run dashboard.py
+Run (PowerShell, from this folder):
+  & "tradingview-mcp\.venv\Scripts\python.exe" -m streamlit run dashboard.py
 """
 from __future__ import annotations
 
