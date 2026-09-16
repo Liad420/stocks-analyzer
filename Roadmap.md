@@ -4,7 +4,7 @@
 
 *Last updated 2026-09-16 - SSOT BACKTEST ENGINE: `backtest_harness.py` (149 -> ~600 lines) + `strategy_core.py` (pure rules) + `contracts.py` (execution port + `SimulatedBroker`/`LiveBroker`) now back the dashboard, which the old 1,812-line `backtest.py` could not do without duplicating every rule. Bit-identical funnel vs the legacy script on the same tickers, with the ONE documented fix (legacy applied entry slippage twice). Year windows (`--year/--years/--from/--to`), benchmark comparison (SPY/QQQ/IWM by default, ANY symbol incl. ^GSPC/^IXIC/^RUT, rebased to % from the window's first close; validated against the real 2023/2024 index returns), `--universe-file`, `--mcap-mode`, `--bench`, per-ticker funnel, exit-reason rationale log and a biases block are all in the report the Backtest view renders; the dashboard's engine selector keeps the legacy script one click away for comparison. Task 21.7 opened (the four-push Telegram cadence: digest -> entries with SL/TP -> exit pushes naming which stop/target fired with $ and R -> daily roll-up).
 
-*Phase 27 shipped 2026-09-16 (plan committed first as b909c5a, implementation as 07d2795; 27.1-27.7 done, 27.6 measured). The replay now pays IBKR Pro Tiered per-share costs instead of a flat % of notional ($0.0060/share, $0.35 per-order floor, 1% of trade value cap, SEC/TAF available but folded), arms every setup for 3 sessions instead of 1, trails at 2.0xATR once +1R, floors the stop at the fill price once +1R, and gates ADR at 2.2% instead of 3.0%. Measured on the same 2024 window and 100-name universe, only the policy differing: trades 8 -> 19, win rate 25% -> 42%, expectancy -0.16R -> -0.12R, and the MFE >= 1.5R giveback leak is GONE (worst realised R -1.02 -> +0.20, one trade saved by the new break-even floor). Total R (-1.26 -> -2.36) and Sharpe (-0.24 -> -0.38) got worse because that same trail cuts winners at ~+0.5R before the 2.5R target: the mechanism is proven, its values are not - Task 27.8 is the open tuning decision.*
+*Phase 27 shipped 2026-09-16 (plan committed first as b909c5a, implementation as 07d2795; 27.1-27.7 done, 27.6 measured). The replay now pays IBKR Pro Tiered per-share costs instead of a flat % of notional ($0.0060/share, $0.35 per-order floor, 1% of trade value cap, SEC/TAF available but folded), arms every setup for 3 sessions instead of 1, trails at 2.0xATR once +1R, floors the stop at the fill price once +1R, and gates ADR at 2.2% instead of 3.0%. Measured on the same 2024 window and 100-name universe, only the policy differing: trades 8 -> 19, win rate 25% -> 42%, expectancy -0.16R -> -0.12R, and the MFE >= 1.5R giveback leak is GONE (worst realised R -1.02 -> +0.20, one trade saved by the new break-even floor). Total R (-1.26 -> -2.36) and Sharpe (-0.24 -> -0.38) got worse because that same trail cuts winners at ~+0.5R before the 2.5R target: the mechanism is proven, its values are not. Task 27.8 (closed) then swept six trail/BE value sets on ONE snapshot and found NO value change is warranted: the mechanism is worth +3.67R against a no-trail control (-6.03R vs -2.36R), and the 2024-only winner (3.0xATR @ 1.5R) LOST out-of-sample on 2023 (-0.79R vs the defaults' +1.12R), so the shipped defaults (trail 2.0xATR @ 1.0R, break-even 1.0R) stand unchanged. 2023 is no longer a zero-trade year: it is the PROFITABLE one (21 trades, +1.12R, PF 1.16) now that the 3-session trigger window and 2.2% ADR floor are in. Task 27.9 (open) is the real next lever - the residual negative expectancy is entry/exit GEOMETRY, not the trail (the 2.5R target fills on only 2 of 19 trades), so target_r, a +2R scale-out, a SPY/breadth regime gate and stop_atr are the candidates; every one of them must be measured over 2023 AND 2024 together, because 27.8 proved a single-window ranking picks curve-fits.*
 
 ## Phase 1: Foundation & Safe State
 - [x] Task 1.1: Create/verify `.gitignore` (ensure `.env`, `*.db`, `__pycache__/`, `charts/` are ignored). ✅ Done & committed with the roadmap initialization.
@@ -878,21 +878,85 @@ logic; gap-through-target locks the MOC-equivalent gain at next open.*
   one-release comparison only).
   - Verify: dashboard headless sweep clean; the printed command contains every
     knob; the legacy engine's flat-% path is untouched.
-- [ ] Task 27.8 *(open decision, opened by 27.6's measurement)*: **re-tune the
-  trade-management VALUES now that the mechanism is proven.** 27.6 showed the
-  trail/short-exit mechanism fixes the giveback but gives back the profit with
-  it (avg win 2.42R -> 0.98R, total R -1.26 -> -2.36). The trail has to give
-  back LESS than it saves. Candidates, each one sweepable from the Manager
-  against the SAME 2024 window (one run per value):
-    (a) `trail_activate_r` 1.0 -> 1.5 or 2.0 — let the trade reach +2R before
-        the trail may touch it (leaves the 2.5R target reachable);
-    (b) `trail_atr` 2.0 -> 3.0 — a wider trail, fewer cuts, more room;
-    (c) `breakeven_at_r` 1.0 -> 1.5 — the floor must not arm inside the noise;
-    (d) a partial scale-out at +2R (half off, trail the rest) — NEW mechanism,
-        so it would be its own task, not a value change.
-  Only the DEFAULTS may change here: 27.1-27.5's mechanism, the cost model and
-  the SSOT wiring stay exactly as they are.
-  - Verify: a sweep table (value -> trades / total R / avg win R / worst
-    MFE >= 1.5R outcome) recorded in this file, the winning set as the
-    `Policy.from_env()` defaults, 27.6's round-trip floor still satisfied
-    (nothing with MFE >= 1.5R closing below -0.5R), and no self-check broken.
+- [x] Task 27.8 ✅ Done & measured 2026-09-16 *(closed — verdict: NO VALUE CHANGE)*:
+  **re-tune the trade-management VALUES now that the mechanism is proven.**
+  27.6 showed the trail fixes the giveback but gives back the profit with it
+  (avg win 2.42R -> 0.98R, total R -1.26 -> -2.36), so the question was whether
+  a wider/later trail keeps more of the winner. Six candidate value sets were
+  swept against the SAME 2024 window, the SAME 100-name universe, the SAME 5y
+  span and the SAME IBKR-tiered costs — one process, one universe snapshot, one
+  bar fetch, so the ONLY thing differing between rows is the policy:
+
+  | config (trail xATR @ activateR, BE R) | trades | win rate | total R | expectancy | Sharpe | max DD | avg win R | worst MFE >= 1.5R |
+  |---|---|---|---|---|---|---|---|---|
+  | **27.6 defaults: 2.0xATR @ 1.0R, BE 1.0** | **19** | **42%** | -2.36 | **-0.12** | -0.38 | 6.26% | 0.98 | +0.20 |
+  | A: 3.0xATR @ 1.5R, BE 1.0 | 18 | 22% | **-1.88** | -0.10 | **-0.26** | 4.71% | 1.85 | -0.03 |
+  | B: 3.0xATR @ 2.0R, BE 1.5 | 18 | 22% | -2.88 | -0.16 | -0.40 | 5.67% | 1.85 | -0.03 |
+  | C: 2.0xATR @ 1.5R, BE 1.0 | 19 | 42% | -2.36 | -0.12 | -0.38 | 6.26% | 0.98 | +0.20 |
+  | D: 2.5xATR @ 2.0R, BE 1.5 | 18 | 22% | -2.56 | -0.14 | -0.35 | 5.66% | 1.93 | -0.03 |
+  | E: trail OFF + BE OFF (control) | 16 | 19% | **-6.03** | -0.38 | -0.71 | 7.42% | 2.41 | **-1.03** |
+
+  Three findings, all measured, none of them opinion:
+    1. **The mechanism is worth +3.67R.** Row E (the pre-27.3 behaviour on the
+       new trigger/ADR/cost baseline) is where the leak lives: MFE 2.30R closed
+       at -1.03R on PANW, 1.89R -> -1.02R on WDC, 1.64R -> -1.02R on SCCO. Every
+       one of A-E's trail rows holds the same trades at >= -0.03R. 27.3/27.4 were
+       right; the trade-off is not close.
+    2. **`trail_activate_r` is INERT inside 1.0-1.33R (C is bit-identical to the
+       defaults).** Not a bug: at +1R the trail sits at `high_water - 2.0xATR`,
+       which is at or BELOW entry, so the break-even floor from 27.4 dominates
+       and the trail's activation threshold never binds. The two knobs are
+       coupled, and only `trail_atr` moves the outcome until activate > 1.33R.
+    3. **A WINNER FITTED TO ONE YEAR IS NOT A RESULT.** A beat the defaults on
+       2024 (-1.88R vs -2.36R), which is exactly what a 2024-only ranking is
+       prone to. Replayed over 2023 as well (one snapshot, two windows):
+
+  | window / config | trades | win rate | total R | expectancy | Sharpe | profit factor | max DD | avg win R | worst MFE >= 1.5R |
+  |---|---|---|---|---|---|---|---|---|---|
+  | 2023 defaults | 21 | 43% | **+1.12** | **+0.05** | **+0.24** | 1.16 | 5.70% | 1.26 | +0.20 |
+  | 2023 winner A | 20 | 20% | -0.79 | -0.04 | +0.12 | 0.97 | 7.04% | 2.39 | -0.03 |
+  | 2024 defaults | 19 | 42% | -2.36 | -0.12 | -0.38 | 0.75 | 6.26% | 0.98 | +0.20 |
+  | 2024 winner A | 18 | 22% | -1.88 | -0.10 | -0.26 | 0.77 | 4.71% | 1.85 | -0.03 |
+
+  Over the two years TOGETHER the defaults give -1.24R over 40 trades
+  (expectancy -0.031R); winner A gives -2.67R over 38 (expectancy -0.070R). A
+  was curve-fit to 2024 and did not survive the second window. **Verdict: keep
+  27.6's defaults exactly as shipped (trail 2.0xATR @ 1.0R, break-even 1.0R).
+  No default changes; 27.1-27.5's mechanism, the cost model and the SSOT wiring
+  are untouched by this task.** The 27.6 round-trip floor is satisfied by every
+  retained config (nothing with MFE >= 1.5R closed below -0.5R; worst is +0.20R).
+
+  Also answers the standing "0 trades in 2023" question: with 27.2's 3-session
+  window and 27.5's 2.2% ADR floor, 2023 is no longer empty — it is the PROFITABLE
+  year (21 trades, +1.12R, PF 1.16). The starvation was a gate artefact, not a
+  lack of setups.
+  - Verify (all met): sweep table above recorded in this file; one-run-per-value
+    sweepable from the Manager against the same window; the retained default set
+    passes `Policy.from_env()`; 27.6's round-trip floor satisfied; strategy_core /
+    contracts / test_harness / dashboard self-checks all green; no source file
+    changed by this task (measurement only).
+- [ ] Task 27.9 *(opened by 27.8's measurement — the leak moved, it did not
+  close)*: **the remaining negative expectancy is an ENTRY/EXIT-GEOMETRY problem,
+  not a trail problem.** 27.8 exhausted the trail dimension: at the retained
+  defaults the arithmetic is win_rate x avg_win vs (1 - win_rate) x avg_loss =
+  0.42 x 0.98R - 0.58 x 0.93R = -0.127R, and the same identity holds in 2023 with
+  a POSITIVE sign (0.43 x 1.26 - 0.57 x 0.85 = +0.057R). To break even at a 42%
+  win rate the average win must reach **+1.28R**; it is at 0.98R, because the
+  2.5R target fills on only **2 of 19** trades — a 2.5R target on a 1.5xATR stop
+  demands a 3.75xATR move. So the open levers are (each its own measured task,
+  none of them a trail value):
+    (a) `target_r` 2.5 -> 2.0 (or a RATCHETED target: 2.0R while the trail is
+        unarmed, 2.5R once it is) — make the target reachable so winners realise;
+    (b) a partial scale-out at +2R, trail the remainder (NEW mechanism, so a new
+        task, and 27.8's sweep says it must not arm earlier than +2R);
+    (c) entry QUALITY: 2023 wins and 2024 loses on identical rules — test a
+        regime gate (e.g. only arm when SPY is above its 50-day, or a breadth
+        floor) rather than another stop tweak;
+    (d) `stop_atr` 1.5 -> 1.2/2.0 — changes the R denominator, so it is tested
+        AFTER (a), never at the same time.
+  - Constraint: **measure over 2023 AND 2024 together, always** — 27.8 proved a
+    single-window ranking picks curve-fits. A candidate that wins one year and
+    loses the other is a rejection, not a winner.
+  - Verify: a two-window table per candidate recorded in this file; any change
+    to `Policy` defaults re-run through the full self-check set; the 27.6
+    round-trip floor still satisfied on BOTH windows.
