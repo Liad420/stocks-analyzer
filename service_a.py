@@ -56,7 +56,7 @@ load_dotenv()
 
 import stage1_filter
 import stage2_precision
-from patterns.quantitative import pocket_pivot
+import strategy_core
 
 log = logging.getLogger(__name__)
 
@@ -72,21 +72,13 @@ _ET_FALLBACK = timezone(timedelta(hours=-4))   # EDT — only if tzdata is absen
 
 
 def _pocket_baseline(stock_data) -> int | None:
-    """max_down_vol_10d via the REAL detector — never hand-rolled twice.
+    """max_down_vol_10d — the rule lives in strategy_core (ONE implementation).
 
-    Monotone drift has NO down-days (max_down_vol_10 == 0) — that means no
-    baseline exists yet (a later pocket trigger on a zero baseline would
-    fire on dust volume), so 0 maps to None like any unusable input.
+    Service B's trigger compares projected volume against this baseline; the
+    number must be identical in the live JSON and in a replay, so this is a
+    delegation, not a second copy of the detector call.
     """
-    try:
-        m = pocket_pivot(stock_data).metrics
-    except (ValueError, TypeError, KeyError):
-        return None
-    v = m.get("max_down_vol_10")
-    try:
-        return int(v) if v is not None and int(v) > 0 else None
-    except (TypeError, ValueError):
-        return None
+    return strategy_core.pocket_baseline(stock_data)
 
 
 def _default_fetch(tickers):
@@ -179,12 +171,14 @@ def build_watchlist(stage1_rows, spy_closes, sma200_by_ticker=None,
             "squeeze_kc_upper": verdict.get("squeeze_kc_upper"),
             "sma50": verdict["sma50"], "close": float(cand["close"]),
             "earnings_date": earn.get(t),
+            # Task 22.8 exposure + the backtest's sector report read this; it is
+            # None when the screener feed stops carrying a sector column.
+            "sector": cand.get("sector"),
             "max_down_vol_10d": _pocket_baseline(frame),
         })
-    rows.sort(key=lambda r: r["mansfield_rs"], reverse=True)
-    rows = rows[:cap]
-    for i, r in enumerate(rows, 1):
-        r["rank"] = i
+    # The daily RS truncation is strategy_core's rule (same call a replay
+    # makes): rank the day's survivors by Mansfield RS desc, keep ``cap``.
+    rows, _displaced = strategy_core.cross_sectional_rank(rows, cap)
     note = None
     if len(rows) < min_cap:
         note = (f"thin watchlist: {len(rows)} survivors (< {min_cap}) — "
