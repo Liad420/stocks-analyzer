@@ -4,6 +4,8 @@
 
 *Last updated 2026-09-16 - SSOT BACKTEST ENGINE: `backtest_harness.py` (149 -> ~600 lines) + `strategy_core.py` (pure rules) + `contracts.py` (execution port + `SimulatedBroker`/`LiveBroker`) now back the dashboard, which the old 1,812-line `backtest.py` could not do without duplicating every rule. Bit-identical funnel vs the legacy script on the same tickers, with the ONE documented fix (legacy applied entry slippage twice). Year windows (`--year/--years/--from/--to`), benchmark comparison (SPY/QQQ/IWM by default, ANY symbol incl. ^GSPC/^IXIC/^RUT, rebased to % from the window's first close; validated against the real 2023/2024 index returns), `--universe-file`, `--mcap-mode`, `--bench`, per-ticker funnel, exit-reason rationale log and a biases block are all in the report the Backtest view renders; the dashboard's engine selector keeps the legacy script one click away for comparison. Task 21.7 opened (the four-push Telegram cadence: digest -> entries with SL/TP -> exit pushes naming which stop/target fired with $ and R -> daily roll-up).
 
+*Phase 27 shipped 2026-09-16 (plan committed first as b909c5a, implementation as 07d2795; 27.1-27.7 done, 27.6 measured). The replay now pays IBKR Pro Tiered per-share costs instead of a flat % of notional ($0.0060/share, $0.35 per-order floor, 1% of trade value cap, SEC/TAF available but folded), arms every setup for 3 sessions instead of 1, trails at 2.0xATR once +1R, floors the stop at the fill price once +1R, and gates ADR at 2.2% instead of 3.0%. Measured on the same 2024 window and 100-name universe, only the policy differing: trades 8 -> 19, win rate 25% -> 42%, expectancy -0.16R -> -0.12R, and the MFE >= 1.5R giveback leak is GONE (worst realised R -1.02 -> +0.20, one trade saved by the new break-even floor). Total R (-1.26 -> -2.36) and Sharpe (-0.24 -> -0.38) got worse because that same trail cuts winners at ~+0.5R before the 2.5R target: the mechanism is proven, its values are not - Task 27.8 is the open tuning decision.*
+
 ## Phase 1: Foundation & Safe State
 - [x] Task 1.1: Create/verify `.gitignore` (ensure `.env`, `*.db`, `__pycache__/`, `charts/` are ignored). ✅ Done & committed with the roadmap initialization.
 - [x] Task 1.2: Create a `.env.example` file with placeholder variables for TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID. ✅ Done & user-tested (python-dotenv already installed).
@@ -842,7 +844,7 @@ logic; gap-through-target locks the MOC-equivalent gain at next open.*
   - Verify: `squeeze;adr` rejections fall; a 2.2-3.0% ADR large-cap leader that
     used to be rejected reaches Stage 2; the gate's own self-check passes at
     both the new default and an explicitly-set 3.0.
-- [ ] Task 27.6: **Re-run verification (the whole point)** — replay 2024 through
+- [x] Task 27.6 ✅ Done & measured 2026-09-16: **Re-run verification (the whole point)** — replay 2024 through
   `backtest_harness.py` with 27.1-27.5 applied, same universe / window / cost
   basis as the -1.49% run, and publish the side-by-side: Total R, Win Rate,
   Expectancy, Sharpe, max drawdown, trade count, plus a per-trade MFE-vs-exit
@@ -851,6 +853,22 @@ logic; gap-through-target locks the MOC-equivalent gain at next open.*
   a result, not a failure.
   - Verify: same command, only the policy differing; every trade with
     MFE >= 1.5R exits above -0.5R; the report opens clean in the dashboard.
+  - ✅ MEASURED 2026-09-16. Same 100-name universe, same 5y span, same 2024
+    window, only the policy differing (baseline `backtest_report_2024_limit100.json`,
+    after `backtest_report_2024_phase27.json`):
+      trades 8 -> 19 | win rate 25% -> 42% | expectancy -0.16R -> -0.12R
+      total R -1.26 -> -2.36 | Sharpe -0.24 -> -0.38 | max DD 4.08% -> 6.26%
+      avg win 2.42R -> 0.98R | avg loss -1.02R -> -0.93R
+    **The round-trip leak is gone.** Of the trades with MFE >= 1.5R the worst
+    realised R went from -1.02 to **+0.20**: SHOP +1.52 MFE -> +0.20 (trailing
+    stop), SCCO +1.64 -> +0.31, PANW +1.89 -> +0.56, WDC +1.89 -> +0.56, STX
+    +2.15 -> +0.83, and NFLX +1.14 -> -0.03 was saved by the new floor itself
+    (`break-even stop` where the old rules had no floor at all).
+    **But the same trail costs more than it saves at 2.0xATR armed at 1.0R.**
+    The average win collapsed 2.42R -> 0.98R because winners are cut at ~+0.5R,
+    before the 2.5R target that used to be the profit engine, so Total R and
+    Sharpe both got worse even though every individual giveback shrank. The
+    MECHANISM is proven; its VALUES need a sweep - Task 27.8.
 - [x] Task 27.7 ✅ Done & self-tested 2026-09-16: **SSOT + UI hygiene** — the Manager exposes all six knobs
   (`--trigger-sessions`, `--trail-atr`, `--trail-activate-r`,
   `--breakeven-at-r`, `--adr-min`, `--cost-model`) as real flags *and* env, the
@@ -860,3 +878,21 @@ logic; gap-through-target locks the MOC-equivalent gain at next open.*
   one-release comparison only).
   - Verify: dashboard headless sweep clean; the printed command contains every
     knob; the legacy engine's flat-% path is untouched.
+- [ ] Task 27.8 *(open decision, opened by 27.6's measurement)*: **re-tune the
+  trade-management VALUES now that the mechanism is proven.** 27.6 showed the
+  trail/short-exit mechanism fixes the giveback but gives back the profit with
+  it (avg win 2.42R -> 0.98R, total R -1.26 -> -2.36). The trail has to give
+  back LESS than it saves. Candidates, each one sweepable from the Manager
+  against the SAME 2024 window (one run per value):
+    (a) `trail_activate_r` 1.0 -> 1.5 or 2.0 — let the trade reach +2R before
+        the trail may touch it (leaves the 2.5R target reachable);
+    (b) `trail_atr` 2.0 -> 3.0 — a wider trail, fewer cuts, more room;
+    (c) `breakeven_at_r` 1.0 -> 1.5 — the floor must not arm inside the noise;
+    (d) a partial scale-out at +2R (half off, trail the rest) — NEW mechanism,
+        so it would be its own task, not a value change.
+  Only the DEFAULTS may change here: 27.1-27.5's mechanism, the cost model and
+  the SSOT wiring stay exactly as they are.
+  - Verify: a sweep table (value -> trades / total R / avg win R / worst
+    MFE >= 1.5R outcome) recorded in this file, the winning set as the
+    `Policy.from_env()` defaults, 27.6's round-trip floor still satisfied
+    (nothing with MFE >= 1.5R closing below -0.5R), and no self-check broken.
