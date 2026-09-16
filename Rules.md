@@ -47,6 +47,8 @@ Your goal is to build and upgrade the "STOCKS ANALYZER" project into a productio
 - Use Conventional Commits (e.g., `feat:`, `fix:`, `refactor:`).
 - Gitignore: Ensure `.gitignore` ignores `.env`, `__pycache__`, the `.venv`, and ALL `.db` files.
 - NEVER commit broken code. Only commit AFTER the user confirms the script ran successfully.
+- Standing instruction (user, 2026-09-16): commit AND push autonomously — do NOT wait for confirmation. The gate replaces "wait for the user's terminal output" for routine changes: run the module's own self-check (plus `test_harness.py` when the strategy path is touched) yourself, and only then commit + push. Never push code whose self-check fails. Group changes into atomic Conventional Commits and push to `origin/main` in the same turn.
+- Never `git add -A`: add explicit paths. Scratch/probe files (`_*.py`, `_*.log`, `_*.json`) and the vendored `tradingview-mcp/` tree (nested repo + its 536 MB `.venv`) stay out of the repo.
 
 # 4. Python Backend Best Practices
 - Architecture: Keep logic modular (`scanner.py`, `bulk_scanner.py`, `patterns.py`, `charting.py`, `database.py`).
@@ -60,7 +62,7 @@ Your goal is to build and upgrade the "STOCKS ANALYZER" project into a productio
 - No Placeholders: Deliver complete, runnable code. Do not leave TODO stubs.
 - Build It Right, Once: When a choice exists between a quick hack and a robust, production-grade solution, ALWAYS pick the robust one. Prefer well-maintained standard libraries/tools over hand-rolled approximations. The user wants to build this project once, on a foundation that is 100% working.
 - Troubleshooting: If TradingView MCP is unavailable, check `cline_mcp_settings.json` first.
-- Wait for Testing: After writing code, PAUSE. Instruct the user how to run it in PowerShell, and wait for their terminal output.
+- Wait for Testing: After writing code, PAUSE. Instruct the user how to run it in PowerShell, and wait for their terminal output. *(Superseded for routine changes by the standing git instruction in §3: run the self-checks yourself, then commit + push.)*
 - Language Policy: All code, variables, and GitHub commit messages MUST be in English.
 
 # 6. AI & Notifications
