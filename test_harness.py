@@ -15,11 +15,11 @@ import json
 
 import pandas as pd
 
-from backtest_harness import (apply_gate_overrides, load, load_benchmarks,
+from trading_system.core.backtest_harness import (apply_gate_overrides, load, load_benchmarks,
                               policy_for, run, signal_on, universe_rows,
                               windows_for)
-from contracts import benchmark_returns, format_report
-from strategy_core import Policy, UNCLASSIFIED
+from trading_system.core.execution import benchmark_returns, format_report
+from trading_system.core.contracts import Policy, UNCLASSIFIED
 
 
 def _ramp(n, px, drift, band=0.03):

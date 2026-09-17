@@ -35,7 +35,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from contracts import benchmark_returns   # ONE rebasing rule: chart == CLI text
+from trading_system.core.execution import benchmark_returns   # ONE rebasing rule: chart == CLI text
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPORT_GLOB = os.environ.get("DASH_REPORT_GLOB", "backtest_report*.json")

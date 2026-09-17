@@ -69,19 +69,10 @@ def _num(v):
     return f if math.isfinite(f) else None
 
 
-def spy_regime_ok(spy_closes) -> tuple:
-    """SPY close > SMA50 over the last 50 closes. Fail-closed on bad data."""
-    try:
-        closes = [float(c) for c in (spy_closes or [])][-REGIME_SMA:]
-    except (TypeError, ValueError):
-        return False, "spy-history-unusable"
-    if (len(closes) < REGIME_SMA
-            or any(not math.isfinite(c) or c <= 0 for c in closes)):
-        return False, f"spy-history-short({len(closes)}/{REGIME_SMA})"
-    sma = math.fsum(closes) / len(closes)
-    if closes[-1] > sma:
-        return True, "spy-above-sma50"
-    return False, "spy-below-sma50"
+# Phase 32 modular move: ONE home - trading_system/filters/macro_regime.py.
+# The rule itself (SPY close > SMA50, fail-closed) is unchanged and the
+# same object is exposed under the historical name below.
+from trading_system.filters.macro_regime import spy_regime_ok
 
 
 def _sma200_up(series) -> tuple:
