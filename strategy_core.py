@@ -81,6 +81,26 @@ class Policy:
     # breakout came on day 2-3 — a one-session window measured latency, not the
     # setup.)
     max_coil_pct: float = 0.0        # coil-tightness cap, 0 = off
+    # --- Task 27.10 entry family: v1 squeeze vs v2 pullback/donchian/keltner --
+    # squeeze   = shipped v1 (TTM squeeze level, breakout trigger, gap = skip)
+    # pullback  = v2: Donchian-style breakout 3-8 bars ago + 10EMA touch on dry
+    #             volume, holds pivot -3%; entry = signal close, fills next open
+    # donchian  = 55d-high breakout confirmation (close IS the high + volume)
+    # keltner   = squeeze coil that already pushed through kc_upper (confirmation,
+    #             not containment): level = kc_upper, same trigger as squeeze
+    entry_family: str = "squeeze"
+    pb_breakout_lookback: int = 50   # prior-high window for the v2 breakout bar
+    pb_breakout_min_age: int = 3     # breakout 3-8 bars ago (not today)
+    pb_breakout_max_age: int = 8
+    pb_breakout_volx: float = 1.3    # breakout volume multiple
+    pb_ema_period: int = 10          # which EMA the pullback must touch
+    pb_touch_pct: float = 1.0        # low touches EMA within +/- this %
+    pb_max_volx: float = 1.0         # pullback-day volume must be dry (vs SMA50)
+    pb_hold_pct: float = 3.0         # pullback low holds pivot - this %
+    kelt_confirm_days: int = 3       # close above kc_upper within last N bars
+    donchian_days: int = 55          # Donchian channel length
+    donchian_volx: float = 1.5       # breakout-day volume multiple (vs SMA50)
+    donchian_atr_pct: float = 4.0    # ATR% cap so it is a coil, not extended
     trail_atr: float = 2.0           # Task 27.3: ATR distance, 0 = off
     # (was 0.0: the stop never moved, so WDC +1.98R / SHOP +1.69R / SCCO +1.63R
     # of open profit round-tripped into full -1.0R losses.)
@@ -135,7 +155,30 @@ class Policy:
             max_positions=_i("BACKTEST_MAX_POSITIONS", d.max_positions),
             sector_max_positions=_i("BACKTEST_SECTOR_MAX_POSITIONS",
                                     d.sector_max_positions),
+            entry_family=_env("BACKTEST_ENTRY_FAMILY",
+                               d.entry_family).strip().lower(),
+            pb_breakout_lookback=_i("BACKTEST_PB_LOOKBACK",
+                                     d.pb_breakout_lookback),
+            pb_breakout_min_age=_i("BACKTEST_PB_MIN_AGE",
+                                    d.pb_breakout_min_age),
+            pb_breakout_max_age=_i("BACKTEST_PB_MAX_AGE",
+                                    d.pb_breakout_max_age),
+            pb_breakout_volx=_f("BACKTEST_PB_VOLX", d.pb_breakout_volx),
+            pb_ema_period=_i("BACKTEST_PB_EMA", d.pb_ema_period),
+            pb_touch_pct=_f("BACKTEST_PB_TOUCH_PCT", d.pb_touch_pct),
+            pb_max_volx=_f("BACKTEST_PB_MAX_VOLX", d.pb_max_volx),
+            pb_hold_pct=_f("BACKTEST_PB_HOLD_PCT", d.pb_hold_pct),
+            kelt_confirm_days=_i("BACKTEST_KELT_DAYS", d.kelt_confirm_days),
+            donchian_days=_i("BACKTEST_DONCHIAN_DAYS", d.donchian_days),
+            donchian_volx=_f("BACKTEST_DONCHIAN_VOLX", d.donchian_volx),
+            donchian_atr_pct=_f("BACKTEST_DONCHIAN_ATR_PCT",
+                                 d.donchian_atr_pct),
         )
+        if policy.entry_family not in (
+                "squeeze", "pullback", "donchian", "keltner"):
+            raise ValueError(
+                "BACKTEST_ENTRY_FAMILY=%r: want squeeze|pullback|donchian|keltner"
+                % (policy.entry_family,))
 # ---------------------------------------------------------------------------
 # The shared vocabulary (the only shapes that cross a boundary)
 # ---------------------------------------------------------------------------
@@ -173,6 +216,17 @@ class MarketEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class EntrySpec:
+    kind: str = "breakout"
+    level: float = 0.0
+    stop_hint: float = 0.0
+
+    @property
+    def is_market(self) -> bool:
+        return self.kind == "market"
+
+
+@dataclass(frozen=True, slots=True)
 class SignalEvent:
     """A funnel survivor — field-for-field a watchlist_latest.json row.
 
@@ -193,6 +247,13 @@ class SignalEvent:
     rank: int | None = None
     max_down_vol_10d: int | None = None
     bar_index: int | None = None     # bar the signal was read at (replay only)
+    entry_kind: str = "breakout"
+    stop_hint: float = 0.0
+
+    @property
+    def entry_spec(self) -> "EntrySpec":
+        return EntrySpec(kind=self.entry_kind, level=self.level,
+                         stop_hint=self.stop_hint)
 
 
 @dataclass(frozen=True, slots=True)
@@ -412,6 +473,118 @@ def pocket_baseline(stock_data) -> int | None:
         return None
 
 
+def _ema(values, period: int):
+    out, k, prev = [], 2.0 / (float(period) + 1.0), None
+    for v in values:
+        prev = float(v) if prev is None else float(v) * k + prev * (1.0 - k)
+        out.append(prev)
+    return out
+
+
+def _atr14_list(highs, lows, closes):
+    out, prev = [], None
+    for i in range(len(closes)):
+        if i == 0:
+            prev = float(highs[0]) - float(lows[0])
+        else:
+            tr = max(float(highs[i]) - float(lows[i]),
+                     abs(float(highs[i]) - float(closes[i - 1])),
+                     abs(float(lows[i]) - float(closes[i - 1])))
+            prev = (prev * 13.0 + tr) / 14.0
+        out.append(prev)
+    return out
+
+
+def _sma_list(values, period: int):
+    out, run = [], 0.0
+    for i, v in enumerate(values):
+        run += float(v)
+        if i >= period:
+            run -= float(values[i - period])
+        out.append(run / period if i + 1 >= period else float("nan"))
+    return out
+
+
+def pullback_signal(hist, policy) -> tuple:
+    import math
+    n = len(hist)
+    need = max(int(policy.pb_breakout_lookback),
+               int(policy.pb_breakout_max_age) + 5, 60)
+    if n < need + 1:
+        return False, 0.0, 0.0, "need-%d-bars" % need
+    closes = [float(v) for v in hist["close"].iloc[:]]
+    highs = [float(v) for v in hist["high"].iloc[:]]
+    lows = [float(v) for v in hist["low"].iloc[:]]
+    vols = [float(v) for v in hist["volume"].iloc[:]]
+    ema = _ema(closes, max(2, int(policy.pb_ema_period)))
+    vsma = _sma_list(vols, 50)
+    last, ema_now = closes[-1], ema[-1]
+    last_low, last_vol = lows[-1], vols[-1]
+    if not (math.isfinite(ema_now) and ema_now > 0):
+        return False, 0.0, 0.0, "bad-ema"
+    touch = abs(last_low - ema_now) / ema_now * 100.0
+    if touch > float(policy.pb_touch_pct):
+        return False, 0.0, 0.0, "no-ema-touch"
+    vbase = vsma[-1]
+    if not math.isfinite(vbase) or vbase <= 0:
+        return False, 0.0, 0.0, "bad-vol-base"
+    if last_vol / vbase > float(policy.pb_max_volx):
+        return False, 0.0, 0.0, "vol-wet"
+    lb = int(policy.pb_breakout_lookback)
+    lo_age, hi_age = int(policy.pb_breakout_min_age), int(policy.pb_breakout_max_age)
+    for age in range(lo_age, hi_age + 1):
+        k = n - 1 - age
+        if k < lb:
+            continue
+        pivot = max(highs[k - lb:k])
+        if not pivot or pivot <= 0:
+            continue
+        bk_base = sum(vols[k - lb:k]) / float(lb)
+        bk_volx = vols[k] / bk_base if bk_base > 0 else 0.0
+        if closes[k] > pivot and bk_volx >= float(policy.pb_breakout_volx):
+            floor = pivot * (1.0 - float(policy.pb_hold_pct) / 100.0)
+            if last_low < floor:
+                return False, 0.0, 0.0, "lost-pivot"
+            return True, last, min(last_low, floor) * 0.98, "pb-ok"
+    return False, 0.0, 0.0, "no-breakout"
+
+
+def donchian_signal(hist, policy) -> tuple:
+    import math
+    days = max(10, int(policy.donchian_days))
+    if len(hist) < days + 55:
+        return False, 0.0, 0.0, "need-bars"
+    closes = [float(v) for v in hist["close"].iloc[:]]
+    highs = [float(v) for v in hist["high"].iloc[:]]
+    lows = [float(v) for v in hist["low"].iloc[:]]
+    vols = [float(v) for v in hist["volume"].iloc[:]]
+    last = closes[-1]
+    if last < max(highs[-days:]) * 0.999:
+        return False, 0.0, 0.0, "off-high"
+    vbase = _sma_list(vols, 50)[-1]
+    if not math.isfinite(vbase) or vbase <= 0:
+        return False, 0.0, 0.0, "bad-vol-base"
+    if vols[-1] / vbase < float(policy.donchian_volx):
+        return False, 0.0, 0.0, "vol-thin"
+    atr = _atr14_list(highs, lows, closes)[-1]
+    if not math.isfinite(atr) or atr <= 0 or last <= 0:
+        return False, 0.0, 0.0, "bad-atr"
+    if atr / last * 100.0 > float(policy.donchian_atr_pct):
+        return False, 0.0, 0.0, "atr-wide"
+    return True, last, last - 2.0 * atr, "donchian-ok"
+
+
+def keltner_confirm(hist, kc_upper: float, policy) -> tuple:
+    import math
+    days = max(1, int(policy.kelt_confirm_days))
+    if not math.isfinite(kc_upper) or kc_upper <= 0:
+        return False, "bad-levels"
+    closes = [float(v) for v in hist["close"].iloc[-days:]]
+    if any(c >= kc_upper for c in closes):
+        return True, "closed-above-kc"
+    return False, "no-kc-confirm"
+
+
 def coil_width_pct(level, low) -> float:
     """Coil width as a % of the coil top (0.0 when either edge is missing)."""
     try:
@@ -438,6 +611,9 @@ def plan_order(signal: SignalEvent,
     if atr <= 0:
         return None, "unusable ATR14 (refused to size)"
     stop = round(level - policy.stop_atr * atr, 2)
+    _hint = float(getattr(signal, "stop_hint", 0.0) or 0.0)
+    if math.isfinite(_hint) and 0 < _hint < level:
+        stop = round(max(_hint, level - 2.0 * policy.stop_atr * atr), 2)
     if stop <= 0 or stop >= level:
         return None, f"unusable ATR14 ({atr:g}) - no usable stop"
     risk = level - stop
@@ -454,6 +630,12 @@ def trigger_price(proposal: OrderProposal, event: MarketEvent) -> tuple:
     ``trigger_sessions`` the order stays armed for; the caller owns that
     countdown, because that state is bookkeeping, not a rule.
     """
+    if str(getattr(proposal.signal, "entry_kind", "breakout")) == "market":
+        if event.open <= 0:
+            return None, "no-market-open"
+        return round(event.open, 2), "market open"
+    if event.open > proposal.entry:              # gap rule: never chase
+        return None, "gap-open"
     if event.open > proposal.entry:              # gap rule: never chase
         return None, "gap-open"
     if event.high > proposal.entry:              # trigger: fill AT the level
