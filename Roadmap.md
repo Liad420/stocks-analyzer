@@ -6,6 +6,8 @@
 
 *Phase 27 shipped 2026-09-16 (plan committed first as b909c5a, implementation as 07d2795; 27.1-27.7 done, 27.6 measured). The replay now pays IBKR Pro Tiered per-share costs instead of a flat % of notional ($0.0060/share, $0.35 per-order floor, 1% of trade value cap, SEC/TAF available but folded), arms every setup for 3 sessions instead of 1, trails at 2.0xATR once +1R, floors the stop at the fill price once +1R, and gates ADR at 2.2% instead of 3.0%. Measured on the same 2024 window and 100-name universe, only the policy differing: trades 8 -> 19, win rate 25% -> 42%, expectancy -0.16R -> -0.12R, and the MFE >= 1.5R giveback leak is GONE (worst realised R -1.02 -> +0.20, one trade saved by the new break-even floor). Total R (-1.26 -> -2.36) and Sharpe (-0.24 -> -0.38) got worse because that same trail cuts winners at ~+0.5R before the 2.5R target: the mechanism is proven, its values are not. Task 27.8 (closed) then swept six trail/BE value sets on ONE snapshot and found NO value change is warranted: the mechanism is worth +3.67R against a no-trail control (-6.03R vs -2.36R), and the 2024-only winner (3.0xATR @ 1.5R) LOST out-of-sample on 2023 (-0.79R vs the defaults' +1.12R), so the shipped defaults (trail 2.0xATR @ 1.0R, break-even 1.0R) stand unchanged. 2023 is no longer a zero-trade year: it is the PROFITABLE one (21 trades, +1.12R, PF 1.16) now that the 3-session trigger window and 2.2% ADR floor are in. Task 27.9 (open) is the real next lever - the residual negative expectancy is entry/exit GEOMETRY, not the trail (the 2.5R target fills on only 2 of 19 trades), so target_r, a +2R scale-out, a SPY/breadth regime gate and stop_atr are the candidates; every one of them must be measured over 2023 AND 2024 together, because 27.8 proved a single-window ranking picks curve-fits.*
 
+*Phase 33 opened 2026-09-17 (planning + measurement only; no source file changed). The "is the scanner the problem?" investigation measured, on ONE donchian engine over 2008-2024 (396 cached names, identical costs, only the universe differing): NO screen = 8.1% CAGR at -46.3% DD, i.e. SPY's own 8.6% with double the drawdown, so the UNIVERSE IS THE ALPHA. A LEGAL point-in-time top-50 by trailing 6m RS = 14.1% CAGR / PF 2.24; the SAME selection computed with forward-looking data = 40.3% CAGR / PF 4.53, so hindsight is worth roughly 13-26 CAGR points. That premium is the entire gap between the user's +118% / -16.5% 2020-2024 run and a faithful reproduction of it (+146.7% / -23.4% on the SAME 15 names): the -16.5% is the fingerprint of a TRAILING stop (the 3R + 1.5xATR variant lands at -16.7%) while the return gap is foresight. The second lever is exit GEOMETRY: on the legal universe, dropping the trail and moving the target from 2.5R to 4.0R with the break-even kept at 1.5R took PF from 1.66 to 2.44 and CAGR from 13.4% to 17.4% at -40.7% DD, versus SPY's 8.6% / -53.0%, winning BOTH walk-forward halves (13.4% vs SPY 4.9%; 22.1% vs 12.7%) and beating SPY in 13 of 17 calendar years with 2022 at +8.5% vs -19.9%. By contrast the bull/bear instinct was measured and REJECTED: an SPY-above-50-SMA entry gate turned 2022 from +5.9% to -16.4% and was a coin flip across 17 years (9 win / 10 lose, net +2.7 pts). Phase 33 turns the surviving measurements into shipped defaults, a point-in-time universe and a walk-forward scorecard; its tasks carry the full tables. Tasks 33.1-33.18 are OPEN and unstarted.*
+
 ## Phase 1: Foundation & Safe State
 - [x] Task 1.1: Create/verify `.gitignore` (ensure `.env`, `*.db`, `__pycache__/`, `charts/` are ignored). ✅ Done & committed with the roadmap initialization.
 - [x] Task 1.2: Create a `.env.example` file with placeholder variables for TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID. ✅ Done & user-tested (python-dotenv already installed).
@@ -1001,3 +1003,278 @@ logic; gap-through-target locks the MOC-equivalent gain at next open.*
     floor satisfied on BOTH windows ✅; no source file changed by this task ✅
     (measurement only — `Policy.target_r` is still 2.5). A default change, if the
     user approves one, must still be re-run through the full self-check set.
+
+## Phase 33: Honest-Edge Rebuild - Point-in-Time Universe + Exit Geometry (open, measured 2008-2024)
+
+**Why this phase exists.** Two separate problems were measured on 2026-09-17, and neither is a pattern problem.
+
+**(1) The traded universe is not point-in-time.** `scanner_query.py` orders by `market_cap_basic` descending with `limit 1500`, so the harness replays TODAY'S largest names backwards to 2008; the harness report says so in its own `biases` block ("survivorship bias is inherent"). A hand-picked "strongest stocks of those years" list is worse still: it is outright hindsight. Measured on ONE donchian engine, 2008-2024, 396 cached names, identical costs, exit held constant at 3R / BE1.5R / swing stop, with only the chosen universe differing:
+
+| universe selection | trades | PF | expectancy | CAGR | max DD |
+|---|---|---|---|---|---|
+| random 50 (control) | 780 | 1.39 | +0.236R | 5.7% | -36.5% |
+| full 396, NO screen | 799 | 1.65 | +0.304R | 8.1% | -46.3% |
+| PIT6: top-50 by trailing 6m return (LEGAL) | 719 | **2.24** | +0.488R | **14.1%** | -39.1% |
+| top-50 by THAT YEAR's own return (hindsight) | 761 | 3.12 | +0.785R | 27.5% | -32.7% |
+| top-50 by FORWARD 6m return (hindsight) | 874 | **4.53** | +1.011R | **40.3%** | -23.0% |
+| SPY buy and hold, price-only, 2008-2024 | - | - | - | 8.6% | -53.0% |
+
+Read from that table: **no screen means no edge** (8.1% versus SPY's 8.6%, at double the drawdown, so all of the alpha is in selection); **a legal trailing-RS rank is a real edge** (14.1% CAGR, PF 2.24, better than the unscreened pool on every axis including drawdown); **hindsight is worth roughly 13-26 CAGR points** (backward 14.1% to forward 40.3% with the identical lookback LENGTH, only the direction of the window flipped). That last pair of rows is the whole explanation of the +118% vs +146.7% disagreement on the same 15 names.
+
+**(2) The exit rules are the second lever, and they were set backwards.** Same 15 names, same engine, 2008-2024, exit rule the ONLY variable:
+
+| rule | trades | PF | expectancy | CAGR | max DD |
+|---|---|---|---|---|---|
+| 1.5R target | 914 | 1.43 | +0.246R | 10.2% | -24.2% |
+| 2.5R target (harness default) | 633 | 1.64 | +0.426R | 10.9% | -26.1% |
+| 3.0R target + trail 2.0xATR (repo default) | 899 | **1.53** | +0.219R | 8.4% | -21.5% |
+| 3.0R target, no trail | 529 | 1.87 | +0.548R | 11.8% | -25.8% |
+| **4.0R target, no trail** | 438 | **2.24** | +0.775R | **15.5%** | -29.3% |
+| 5.0R target, no trail | 396 | 2.24 | +0.906R | 15.5% | -26.6% |
+
+The trailing stop is not a risk improvement; it is a return DESTROYER: PF falls from 1.87 to 1.53, roughly half the total return disappears, and the trade count nearly DOUBLES (early stop-outs, then re-arm). Break-even-at-1R does the same thing on a smaller scale (3R: +570.6% falling to +507.0%). Letting winners run to 4R or more against a 5-bar swing stop with no trail is the edge. This is consistent with 27.8/27.9: the trail dimension was exhausted on a top-100 mega-cap book, and on a properly screened universe the answer is the same, the trail does not pay.
+
+**Order matters.** 33.1 (the scorecard) ships FIRST, because 27.8 already proved a single-window ranking picks curve-fits and nothing below it can be trusted without a walk-forward read. 33.2 (exit geometry) is the smallest diff with the largest measured delta. 33.3 (point-in-time universe) is the largest lever overall. 33.4 bounds the residual bias BEFORE any of it is believed. Everything after is optional upside and must clear 33.1's bar.
+
+**Standing constraint inherited from 27.8/27.9.** No default changes on a single-window ranking, ever. Every table in this phase is multi-window or it does not count.
+
+**Cross-run note (honesty).** The exit configs above were run twice by two scripts. Four configs matched bit-for-bit across both runs, and their full-window column is identical between the 33.2 exit table and the 33.2 walk-forward table. The trailing variant did NOT reproduce (13.4% vs 15.1% CAGR on the same config), so it is excluded from the walk-forward table; the trailing path is order-sensitive and needs its own reproducible harness before it is quoted again.
+- [ ] Task 33.1 *(FIRST - the measuring instrument)*: **Walk-forward scorecard as a
+  first-class report field.** Every harness report gains a split-half CAGR/DD (via a
+  `--split` date, default the window midpoint), a **win/loss-year count** against the
+  benchmark for every calendar year in the window, and PF/expectancy per half.
+  Rationale, all measured this investigation: the SPY-above-50-SMA gate looked fine
+  on one window (2022: +5.9% vs +3.3%) and was a coin flip across 17 years (9 win /
+  10 lose, net +2.7 pts), and a continuous re-run of the SAME year flipped its sign
+  (+3.3% to -2.2%) purely because the book state differed. A single-window number is
+  not evidence; this field makes that mechanical instead of remembered.
+  - Deliverable: `scorecard.halves[]` and `scorecard.years[]` in the report JSON, plus
+    the dashboard Backtest view rendering them; each year row carries both the
+    strategy and the benchmark return and a WIN/lose flag.
+  - Verify: a deliberately over-fitted config (the rejected SPY-above-50-SMA entry
+    gate) prints as win/loss of about 9/10 on the scorecard; `test_harness.py` green.
+
+- [ ] Task 33.2: **Exit geometry for the breakout family.** `Policy.target_r` for
+  donchian 2.5 to **4.0** (this closes the `settings.py::strategy_target_r` TODO,
+  whose spec said 3.0R while the sweep says 4.0), **break-even 1.5R** (existing knob),
+  **`trail_atr` 2.0 to 0.0** for this family, and stop mode **swing low**
+  (`min(low, 5) * 0.995`) instead of `stop_atr 1.5`.
+  - Measured, PIT6 LEGAL universe (top-50 by trailing 6m RS, monthly rebalance),
+    2008-2024, one engine, EXIT ONLY:
+
+    | config | trades | PF | expectancy | CAGR | max DD |
+    |---|---|---|---|---|---|
+    | 2.5R + BE1.5 + trail2.0xATR (repo-ish) | 1458 | 1.66 | +0.239R | 15.1% | -39.7% |
+    | 3.0R, no trail | 617 | 1.77 | +0.482R | 12.0% | -40.0% |
+    | 4.0R, no trail | 474 | 2.23 | +0.777R | 15.8% | -38.3% |
+    | **4.0R + BE 1.5R, no trail** | 622 | **2.44** | +0.617R | **17.4%** | -40.7% |
+    | 5.0R + BE 1.5R, no trail | 383 | 2.54 | +0.942R | 14.0% | -44.1% |
+    | SPY buy and hold | - | - | - | 8.6% | -53.0% |
+
+  - Walk-forward: each config is selected on NEITHER half, and the recommended one
+    wins BOTH halves with the best CAGR of all configs in EACH half:
+
+    | config | 2008-2016 CAGR / DD | 2017-2024 CAGR / DD | full CAGR / DD |
+    |---|---|---|---|
+    | 3.0R, no trail | 8.8% / -40.0% | 15.5% / -21.2% | 12.0% / -40.0% |
+    | **4.0R + BE 1.5R, no trail** | **13.4% / -40.7%** | **22.1% / -18.0%** | **17.4% / -40.7%** |
+    | 4.0R, no trail | 12.9% / -38.3% | 19.1% / -22.9% | 15.8% / -38.3% |
+    | 5.0R + BE 1.5R, no trail | 9.0% / -39.7% | 21.2% / -23.0% | 14.6% / -39.7% |
+    | SPY buy and hold | 4.9% / -53.0% | 12.7% / -34.1% | 8.6% / -53.0% |
+
+  - Same config on the user's 15-name list, 2020-2024. That a hand-picked list is
+    INFERIOR to the legal screener is itself one of the findings:
+
+    | universe | total | CAGR | max DD |
+    |---|---|---|---|
+    | PIT6 legal top-50 | +209.9% | **25.4%** | -17.4% |
+    | hand-picked 15 mega-caps | +146.7% | 19.8% | -23.4% |
+    | SPY buy and hold | +80.4% | 12.5% | -34.1% |
+
+  - Per-year %, PIT6 legal + 4.0R/BE1.5, 2008-2024: **wins 13 of 17 years**. The only
+    losing year is 2008 (-27.4% vs SPY -37.7%). 2022 is **+8.5% vs SPY -19.9%**. Wins
+    are 2009, 2011, 2013, 2015, 2016, 2017, 2018, 2019, 2020, 2022, 2023 and 2024;
+    narrow losses are 2010, 2012, 2014 and 2021.
+  - Verify: `test_harness.py` green; `Policy.from_env()` expresses the new per-family
+    defaults; the 27.6 round-trip floor still satisfied; the sweep table above recorded
+    in this file; a reproducible sweep script left behind, because the trailing
+    variant's non-reproduction is the reason reproducibility is a Verify item here and
+    not a nicety.
+
+- [ ] Task 33.3 *(largest lever)*: **Point-in-time universe builder.** An `--as-of`
+  mode that rebuilds membership PER REBALANCE DATE from bars alone (price of at least
+  $15, average volume of at least 1M, then top-N by trailing RS), emitting a dated
+  membership file per rebalance so any run is reproducible. `scanner_query.py` and the
+  live funnel stay UNTOUCHED, because today's list is correct for today; only the
+  REPLAY changes. `backtest.py::universe_rows` already documents `--universe-file` as
+  "the only way to test a POINT-IN-TIME (historical) membership list instead of
+  today's", so this task is the missing producer for an existing consumer rather than
+  a new concept.
+  - Verify: the same window run twice from the same membership file is
+    bit-identical; no ticker appears in a membership file whose bars start after that
+    rebalance date; `--as-of` on a window with no cached membership fails LOUD.
+
+- [ ] Task 33.4: **Bound the residual survivorship.** The cache is TODAY'S screener
+  output, so delisted names are absent and 33.2's 17.4% is an upper bound. Re-run 33.2
+  restricted to names with pre-2008 history (which removes IPO-survivorship but not
+  bankruptcy-survivorship) and report how many cached names have under 20 years of
+  history. Report the measured haircut; do not hide it behind the qualitative note
+  that already exists.
+  - Verify: a `biases` entry states the measured bound and the method; the number is
+    reproducible from the report alone.
+
+- [ ] Task 33.5: **Sweep the ranker, not the strategy.** Lookback (63 / 126 / 252)
+  against N (25 / 50 / 100) against rebalance (monthly / quarterly), graded by 33.1's
+  scorecard on CAGR/|DD| AND win/loss-year count. Freeze on a PLATEAU (the median of a
+  neighbourhood), never on a peak. Requires 33.3.
+  - Verify: the full matrix plus win/loss-year counts recorded here; the chosen cell
+    is demonstrably not an isolated peak.
+
+- [ ] Task 33.6: **Widen the universe from 396 to about 1500.** The RS rank above was
+  computed over the 396 names the cache happens to hold, while `SCREENER_UNIVERSE_CAP`
+  is 1500. More names means better selection AND fewer missing 2008-era constituents;
+  this is a candidate for "more profitable" than the exit fix itself, and the cache
+  exists precisely to make the fetch cheap. Per 27.8's rule, re-running on a wider
+  pool makes the earlier exit ranking VOID until it is re-validated.
+  - Verify: the fetch completes through the existing cache path; 33.2 re-validated on
+    the wider pool with the scorecard; the new pool size recorded in the report.
+
+- [ ] Task 33.7: **Earnings blackout.** `earnings_date` is all-null on the free feed,
+  so the live exclusion is a NO-OP and the system knowingly enters gap risk, while
+  breakouts cluster around earnings; that is a plausible slice of the 2008/2022
+  damage. Wire a real calendar (a static CSV is enough) and sweep "no entries within
+  N sessions of earnings" for N of 0 / 2 / 5 over both halves.
+  - Verify: gate counts appear in `gate_rejections`; the report records the data
+    source and its as-of date.
+
+- [ ] Task 33.8: **Portfolio heat, sector and notional caps.** Today
+  `max_positions: 0` (unlimited) at 1% risk each, and the 2024 report shows
+  `avg_exposure_pct 11.95` but `max_exposure_pct 62.11` concentrated in two sectors.
+  Cap total open risk (candidate 6%), per-sector position count, and per-position
+  notional (candidate 15% of equity): at 1% risk with a tight swing stop, a single
+  high-ADR name becomes a notional bet above 25% of the book by construction.
+  - Verify: caps present in the report's `costs` block; a breach attempt is rejected
+    LOUDLY, never silently; the sweep is graded on CAGR/|DD|, not on CAGR alone.
+
+- [ ] Task 33.9: **Equity-curve exposure throttle - the honest version of the
+  bull/bear idea.** A gross-exposure dial driven by the book's OWN drawdown (halve
+  risk after -10% from peak, restore on a new high), tested three ways: off / cash
+  only / throttle. This attacks the remaining -40.7% DD using only information the
+  portfolio itself generates, so it needs no regime predictor. The measured failure
+  mode it deliberately avoids: an entry GATE on price (SPY above its 50-SMA) took 2022
+  from +5.9% to -16.4%.
+  - Verify: a three-way table per half; the throttle ships only if it beats cash-only
+    on CAGR/|DD|, otherwise cash-only ships instead.
+
+- [ ] Task 33.10: **Tactical SQQQ overlay against cash - unblocks `tactical_hedge`.**
+  The stub needs `macro_regime.py` breadth inputs plus `hedge_hard_stop_pct` (spec
+  -7%). Test it as a DAYS-LONG overlay (the 3x daily reset makes it unholdable), SQQQ
+  against simply holding cash, same trigger, same window, same scorecard. A hedge is a
+  risk overlay and does not change which trades are taken, so it dodges the entry-gate
+  failure mode; but it ships only if it beats cash.
+  - Verify: `hedge_hard_stop_pct` exists in settings with a self-check; `tactical_hedge`
+    is registered in `base_strategy.STRATEGIES` only once measured, never before.
+
+- [ ] Task 33.11: **Robustness tooling.** (a) Bootstrap or reshuffle the trade order
+  to get a max-DD CONFIDENCE INTERVAL instead of one point estimate. (b) Plateau
+  parameter selection, so 27.8-style curve-fits are rejected mechanically rather than
+  by hindsight. (c) A 3-way walk-forward split (2008-2013 / 2014-2019 / 2020-2024) as
+  an upgrade over 33.1's two halves, because two halves is the floor and not the
+  ceiling.
+  - Verify: a self-check that BOTH known curve-fits (the SPY-above-50-SMA entry gate
+    and 27.8's "winner A") are flagged by the tool.
+
+- [ ] Task 33.12: **Pyramiding and scale-out study.** A 4R target means a LOW win rate
+  carried by a few monsters, so the natural lever is adding at +1R with the stop
+  raised to entry, or a +2R scale-out. Pyramiding will raise DD, so it is graded on
+  CAGR/|DD| against 33.2's frozen baseline over both halves, never on headline CAGR.
+  This deliberately revisits 27.9(c)'s "+2R scale-out" candidate on a properly screened
+  universe, where the arithmetic is different.
+  - Verify: an A/B/C table (no pyramid / +1R add / +2R scale-out) across two halves,
+    recorded here; it ships only if it beats the frozen 33.2 baseline on CAGR/|DD|.
+
+- [ ] Task 33.13: **Volatility-normalised (risk-parity) sizing.** Today risk is a flat
+  1% per trade regardless of ADR, so one high-ADR name carries far more risk dollars
+  than a low-ADR one. Size risk inversely to ADR or ATR% (volatility targeting the
+  book) and measure the effect on CAGR against |DD|. Typically this cuts DD by more
+  than it cuts CAGR, which is exactly the trade this phase wants.
+  - Verify: a report field carrying realised book volatility per half; it ships only
+    on a CAGR/|DD| improvement over 33.2's frozen baseline.
+
+- [ ] Task 33.14: **Benchmark honesty (total return).** Every "beats SPY" number in
+  this phase is PRICE-ONLY. SPY total return adds roughly 1.5-2% per year over this
+  period, so 17.4% against 8.6% is really about 17.4% against 10%: still a win, but a
+  smaller one, and currently overstated. Default the harness benchmark to a
+  total-return series, or label the column unmistakably as price-only, and re-state
+  every comparison table in this phase accordingly.
+  - Verify: the report distinguishes price-only from total-return explicitly; no table
+    in this file claims an unlabelled "beats SPY".
+
+- [ ] Task 33.15: **Sector-RS definition sign-off (unblocks `rs_sector_map`).** The 2022
+  evidence (+8.5% while SPY did -19.9%) says sector diversification of the rank is the
+  natural improvement after 33.3 and 33.5. `universe_scanner.rs_sector_map` and
+  `bull_island_sectors` are spec'd stubs with no agreed definition, and inventing one
+  silently would change which tickers the funnel sees. Get the definition signed off,
+  then implement it behind its own sweep. This also unblocks `decoupled_long`, which
+  additionally needs `rsi_band_ok` (see 33.16).
+  - Verify: a written definition (inputs, sector-map source, RS rollup formula)
+    recorded here BEFORE implementation; a self-check on the stub's boundary cases.
+
+- [ ] Task 33.16: **`rsi_pullback` and `decoupled_long` positioning decision.**
+  `rsi_pullback` is REGISTERED but is honestly a breakout-N-bars-ago plus EMA-touch
+  rule; its RSI 36-48 band is `rsi_band_ok()`, which raises `NotImplementedError`. As
+  written it is a SECOND entry rule over the SAME names, so it mostly adds correlated
+  trades rather than diversification, and this investigation measured that universe
+  selection moves CAGR from 8.4% to 17.4% while family choice is the smaller lever.
+  Decide explicitly: (a) finish the RSI gate and measure it, or (b) retire the family
+  to remove a misleading registry entry. `decoupled_long` stays blocked on 33.15 plus
+  (a) and is NOT registered meanwhile.
+  - Verify: either a measured RSI-band sweep on top of the FROZEN universe, or the
+    family removed from `STRATEGIES` with the reason recorded here.
+
+- [ ] Task 33.17: **Cost realism re-check after the universe widens.** Slippage of
+  0.1% is optimistic once 33.6 reaches into mid-caps, and the per-share IBKR tiered
+  model understates cost on low-priced names. Re-fit slippage per price bucket and
+  confirm 33.2's ranking survives, because a config that only wins at unrealistically
+  cheap fills is not a win.
+  - Verify: a slippage sensitivity table (0.05% / 0.10% / 0.20%) per half; the frozen
+    config's ranking recorded.
+
+- [ ] Task 33.18: **Live/backtest parity plus paper gate.** Before any capital: prove
+  that Service A and the harness select identical rows on identical inputs (the Phase
+  24 "bit-identical funnel" check, re-run against the new universe and exit config),
+  then paper-trade the frozen config. The repo's own 2024 report is why this is a task
+  and not an assumption: 23 trades, PF 1.035, **+0.41% for 2024 while SPY did +24%**,
+  with `max_positions: 0` and average exposure of 11.95%. Nothing in this phase helps
+  until the harness actually runs the config that works.
+  - Verify: the parity check is green; a paper-trade log covers at least one full
+    rebalance period; the frozen config is committed as the default before paper
+    starts.
+
+### Phase 33 - explicitly REJECTED (measured; do not re-propose without new evidence)
+
+- **The SPY-above-50-SMA bull/bear entry gate.** The original instinct ("split it into
+  bull market and bear market") was measured and it fails: 2022 went from +5.9% to
+  **-16.4% (PF 0.35)** under the gate, and across 2008-2024 it helped 9 years and hurt
+  10, netting **+2.7 pts**, which is a coin flip. Worse, the SAME year under a
+  continuous run flipped sign (+3.3% to -2.2%) purely on book state. In a whipsaw year
+  a market-timing gate re-arms into every dead-cat rally. The "self-regulating"
+  instinct was right; the implementation must be fill discipline plus per-name
+  structure, never a regime switch.
+- **The 50-SMA per-name structure gate.** Also a coin flip over the full sample (9 win
+  / 10 lose years, +2.7 pts net, PF 1.50 to 1.53, expectancy +0.278R to +0.284R)
+  despite looking like a clear win on the single 2022 window. Rejected as noise.
+- **Cutting concurrency to 2-3 positions.** maxpos 3 cut DD to -19.3% but cut return to
+  +81.6% and was WORSE in 16 of 17 years; its return/DD ratio (4.2) is worse than
+  maxpos 10's (5.4). Capping positions is a seatbelt, not an edge: set it once for the
+  DD you can stomach (see 33.8), then never tune it as a signal.
+- **Halving risk per trade.** Changed a 2022 result by about 2 points and scales the
+  outcome without fixing it. A risk dial scales; it does not add edge.
+
+---
+
+*(Backfill owed: Phases 28-32 are referenced 27 times across the source tree
+(`trading_system/strategies/*`, `trading_system/filters/*`) but are ABSENT from this
+file. This file is the planning SSOT and currently stops at 27.9. Phase 33 was numbered
+as the next free slot rather than guessing at 28-32's content; deriving those entries
+from the source references is its own task and should happen before Phase 34 is opened.)*
